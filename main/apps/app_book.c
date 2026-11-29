@@ -564,9 +564,9 @@ static void draw_reader(uint8_t* fb, size_t page) {
     book_layout_draw_page(fb, page, body_rect(), s_px);
     ttf_set_weight(previous_weight);
     if (ttf_font_is_builtin()) {
-        ui_text(fb, UI_MARGIN, 16, UI_PX_CAPTION, "内建字体缺字，请选择 TF 卡字体", EPD_DRAW_ALIGN_LEFT, false);
+        ui_text(fb, UI_MARGIN, 16, UI_PX_CAPTION, "内置字库仅含常用字", EPD_DRAW_ALIGN_LEFT, false);
         ui_draw_button(fb, (EpdRect){UI_MARGIN, 52, ui_content_width(), 72},
-                       "打开字体页 / 无卡正文可能缺字", false);
+                       "去字体设置下载完整字库", false);
     }
     draw_control(fb, reader_back_rect(), "返回", 103);
     EpdRect track = progress_rect();

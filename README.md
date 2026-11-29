@@ -4,7 +4,9 @@
 
 出门前，在小纸上把微信书架里的书下载好。路上断网也能翻页，短按电源键就合上书，再按一下回到刚才那页。重新联网后，小纸会把阅读位置和时长传回微信读书。
 
-**[下载固件](https://github.com/xiixiixixi/glint-reader/releases/latest/download/Glint-reader.zip) · [第一次安装](docs/INSTALL.md) · [下载完整中文字体](https://github.com/xiixiixixi/glint-reader/releases/latest/download/Glint-fonts.zip) · [版本记录](https://github.com/xiixiixixi/glint-reader/releases)**
+**[用网页安装到小纸](https://xiixiixixi.github.io/glint-reader/) · [第一次安装指南](docs/INSTALL.md) · [离线安装包和版本记录](https://github.com/xiixiixixi/glint-reader/releases)**
+
+在电脑上用 Chrome（谷歌浏览器）或 Edge（微软浏览器）打开安装页，用数据线连上小纸，点按钮选择设备即可刷入。首次使用时，在小纸上打开「传书配网」连上无线网，再到「设置 → 字体 → 下载完整字库」。存储卡可以一直留在机内。
 
 适用设备为 **小纸 Pico（Read Pico）**，4.7 英寸墨水屏，ESP32-S3 主控，16 MB 闪存。Glint 是基于原厂固件开发的独立社区项目。[English guide（英文）](README.en.md) · [日本語（日文）](README.ja-JP.md)
 

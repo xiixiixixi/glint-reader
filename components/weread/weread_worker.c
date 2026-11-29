@@ -87,6 +87,7 @@ enum {
     REQ_DOWNLOAD = 8u,
     REQ_LOGOUT = 16u,
     REQ_CLOUD_TODAY = 32u,
+    REQ_NETWORK_JOB = 64u,
 };
 
 typedef enum {
@@ -117,7 +118,11 @@ typedef struct {
 static struct {
     uint32_t requests;
     uint32_t active_job;
+    weread_network_job_t network_job;
+    void* network_context;
+    bool network_cancelled;
     standby_state_t standby;
+    bool transfer_claim;
     bool hold_net;
     bool cancel_job;
     uint32_t version; ///< 状态或进度有变化时递增，界面据此重绘。/ Bumped on state or progress changes; the page redraws then.
@@ -610,6 +615,23 @@ static void do_download(void) {
              (unsigned)unavailable, (unsigned)total);
 }
 
+static void do_network_job(void) {
+    LOCK();
+    weread_network_job_t run = s_shared.network_job;
+    void* context = s_shared.network_context;
+    bool cancelled = s_shared.network_cancelled;
+    UNLOCK();
+    if (run) {
+        if (!cancelled) weread_net_release_http();
+        esp_err_t err = cancelled ? ESP_ERR_INVALID_STATE : weread_net_up();
+        run(context, err);
+    }
+    LOCK();
+    s_shared.network_job = NULL;
+    s_shared.network_context = NULL;
+    UNLOCK();
+}
+
 static bool standby_radio_off(void) {
     wifi_mode_t mode;
     return esp_wifi_get_mode(&mode) == ESP_ERR_WIFI_NOT_INIT;
@@ -651,6 +673,7 @@ static uint32_t worker_run_requests(uint32_t requests, bool cancel) {
         {REQ_LOGIN, do_login},
         {REQ_DOWNLOAD, do_download},
         {REQ_CLOUD_TODAY, do_cloud_today},
+        {REQ_NETWORK_JOB, do_network_job},
     };
     uint32_t completed = 0;
     for (size_t i = 0; i < sizeof(jobs) / sizeof(jobs[0]); ++i) {
@@ -784,6 +807,31 @@ static void ensure_started(void) {
         s_task = NULL;
         return;
     }
+}
+
+bool weread_network_job_start(weread_network_job_t job, void* context) {
+    ensure_started();
+    if (!s_task || !job || !context) return false;
+    LOCK();
+    bool available = !s_shared.network_job && s_shared.standby == STANDBY_RUNNING;
+    if (available) {
+        s_shared.network_job = job;
+        s_shared.network_context = context;
+        s_shared.network_cancelled = false;
+        s_shared.requests |= REQ_NETWORK_JOB;
+    }
+    UNLOCK();
+    if (available) wake();
+    return available;
+}
+
+void weread_network_job_cancel(void* context) {
+    LOCK();
+    if (s_shared.network_job && s_shared.network_context == context) {
+        s_shared.network_cancelled = true;
+        if (s_shared.active_job == REQ_NETWORK_JOB) *weread_net_cancel_flag() = true;
+    }
+    UNLOCK();
 }
 
 static void request(uint32_t bits) {
@@ -995,10 +1043,46 @@ void weread_resume_standby(void) {
     if (!s_task) return;
     if (s_reader.active) s_reader.last_tick_ms = esp_timer_get_time() / 1000;
     LOCK();
-    s_shared.standby = STANDBY_RUNNING;
+    if (!s_shared.transfer_claim) s_shared.standby = STANDBY_RUNNING;
     UNLOCK();
     wake();
     apply_settle(INT64_MAX);
+}
+
+bool weread_transfer_radio_acquire(void) {
+    LOCK();
+    if (!s_shared.transfer_claim && s_shared.standby != STANDBY_RUNNING) {
+        UNLOCK();
+        return false;
+    }
+    s_shared.transfer_claim = true;
+    if (!s_task) {
+        bool ready = standby_radio_off();
+        s_shared.standby = ready ? STANDBY_PARKED : STANDBY_REQUESTED;
+        UNLOCK();
+        return ready;
+    }
+    const bool notify = s_shared.standby == STANDBY_RUNNING || s_shared.standby == STANDBY_FAILED;
+    if (notify) {
+        s_shared.standby = STANDBY_REQUESTED;
+        if (s_shared.active_job == REQ_LOGIN) {
+            s_shared.requests |= REQ_LOGIN;
+            *weread_net_cancel_flag() = true;
+        }
+    }
+    const bool ready = s_shared.standby == STANDBY_PARKED;
+    UNLOCK();
+    if (notify) wake();
+    return ready;
+}
+
+void weread_transfer_radio_release(void) {
+    LOCK();
+    bool claimed = s_shared.transfer_claim;
+    s_shared.transfer_claim = false;
+    if (claimed && !s_task) s_shared.standby = STANDBY_RUNNING;
+    UNLOCK();
+    if (claimed && s_task) weread_resume_standby();
 }
 
 bool weread_prepare_standby(void) {
@@ -1007,6 +1091,9 @@ bool weread_prepare_standby(void) {
     // 休眠前保存待传秒数，醒后再上传。/ Save pending seconds before standby and resume uploads after wake.
     LOCK();
     s_shared.standby = STANDBY_REQUESTED;
+    // 已取消的字体请求可能还在 DNS 内等待；保留这次电源键请求，等驱动确认关闭。
+    // A cancelled font job may still be resolving DNS. Keep this power request until radio shutdown is acknowledged.
+    const int wait_ms = s_shared.active_job == REQ_NETWORK_JOB && s_shared.network_cancelled ? 30000 : WR_STANDBY_WAIT_MS;
     UNLOCK();
     if (s_reader.active) {
         if (s_reader.unsaved_seconds || s_reader.position_dirty) persist_reader(s_reader.position_dirty);
@@ -1033,7 +1120,7 @@ bool weread_prepare_standby(void) {
             apply_settle(start);
             return true;
         }
-        if (state == STANDBY_FAILED || elapsed >= WR_STANDBY_WAIT_MS) break;
+        if (state == STANDBY_FAILED || elapsed >= wait_ms) break;
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     ESP_LOGW(TAG, "standby postponed: worker is busy");

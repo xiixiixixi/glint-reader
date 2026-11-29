@@ -10,3 +10,7 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
   -Itools/app_loop_stubs -Imain/app -Imain/ui -Itools/ui_gesture_stubs \
   tools/ui_menu_host_test.c main/ui/ui_menu.c -o "$out/menu"
 "$out/menu"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+  -Imain/app -Imain/ui -Imain -Itools/app_loop_stubs -Imain/font \
+  tools/font_pick_host_test.c -o "$out/font_pick"
+"$out/font_pick"

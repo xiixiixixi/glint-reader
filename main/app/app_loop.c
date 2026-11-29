@@ -181,6 +181,10 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     return true;
 }
 
+static bool page_keeps_awake(const app_desc_t* app) {
+    return app->blocks_idle_sleep || (app->has_active_io && app->has_active_io());
+}
+
 // 休眠保留当前页；关机或联网专用页先停止页面资源。
 // Standby keeps the current page. Shutdown and network service pages release page resources first.
 static void perform_power_action(
@@ -191,7 +195,7 @@ static void perform_power_action(
     *held_key = -1;
     cancel_gesture(ctx, current, gesture);
     const bool power_off = action == APP_POWER_OFF;
-    const bool release_page = power_off || current->blocks_idle_sleep;
+    const bool release_page = power_off || page_keeps_awake(current);
     const int leaf = ctx->leaf;
     if (release_page && current->on_exit != NULL) current->on_exit(ctx);
     if (power_off) weread_wait_upload(WR_UPLOAD_WAIT_MS);
@@ -271,7 +275,7 @@ void app_loop_run(const app_loop_config_t* config) {
         ctx.now_ms = esp_timer_get_time() / 1000;
         // 触摸、独占 PMU、以及声明不自动休眠的页都算活动。页面自己的轮询刷新不重置。
         // Touch, PMU-owning pages, and pages that block idle sleep count as activity. A page's own poll does not reset it.
-        if (current->holds_pmu || current->blocks_idle_sleep
+        if (current->holds_pmu || page_keeps_awake(current)
             || (err == ESP_OK && (touch.touched || released))) {
             last_input_ms = ctx.now_ms;
         }

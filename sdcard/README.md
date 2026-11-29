@@ -1,8 +1,8 @@
 # TF 卡部署 / TF card deployment
 
-将本目录的 `fonts/` 整个复制到 TF 卡根目录，包括字体及 `OFL.txt`。也可在设备传书网页上传 `ChillDuanSansVF.ttf`，保存后停止传书。使用内置字体且没有设置过卡上字体时，在「字体」页点任意阅读样式即可使用完整字体。已有的卡上字体选择会保留。网页只接受 TTF（字体文件），许可文本随本部署目录保留。
+小纸连上无线网后，进入「设置 → 字体 → 下载完整字库」。下载和校验完成后，完整寒蝉端黑体与许可证会保存在卡内。若要离线安装，将本目录的 `fonts/` 整个复制到存储卡根目录，包括字体及 `OFL.txt`。也可在设备传书网页上传 `ChillDuanSansVF.ttf`，保存后停止传书。安装后进入「设置 → 字体」，小纸会校验并启用卡上的完整字库。已有的卡上字体选择会保留。网页只接受 TTF（字体文件），许可文本随本部署目录保留。
 
-Copy the entire `fonts/` directory, including `OFL.txt`, to the TF card root. You can also upload `ChillDuanSansVF.ttf` from the transfer webpage and stop transfer after saving. While using the built-in font with no saved external font, choose any reading style to load the full font. An existing external font selection is retained. The webpage accepts TTF files. Keep the license with this deployment package.
+With the card inserted and Wi-Fi connected, open **设置 → 字体 → 下载完整字库** to install the complete font and its license. For offline installation, copy the entire `fonts/` directory, including `OFL.txt`, to the card root. You can also upload `ChillDuanSansVF.ttf` from the transfer webpage and stop transfer after saving. After offline installation, open **设置 → 字体** so the reader can verify and activate the full font. An existing external font selection is retained. The webpage accepts TTF files. Keep the license with this deployment package.
 
 此字体不嵌入固件，不占用内置图书分区；运行时按需从 TF 卡读取。没有 TF 卡时，仍使用仅覆盖界面与演示文字的内置子集。
 

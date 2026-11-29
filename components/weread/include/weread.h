@@ -83,6 +83,13 @@ bool weread_page_tick(void);
 /// (as the Transfer page does); without it the scan underruns and the panel is cleared and redrawn.
 bool weread_net_is_up(void);
 
+/// 复用唯一网络任务运行不需要微信登录的下载。回调在后台收到联网结果，绝不访问存储卡。
+/// Run a download without WeRead login on the shared network worker. The callback gets the connection result and must never touch the card.
+typedef void (*weread_network_job_t)(void* context, esp_err_t connection);
+bool weread_network_job_start(weread_network_job_t job, void* context);
+/// 中断此任务的连接等待，已接受的回调仍会运行一次。/ Interrupt connection setup for this job; an accepted callback still runs exactly once.
+void weread_network_job_cancel(void* context);
+
 weread_state_t weread_state(void);
 /// 最近一次状态文字，界面直接显示。/ The latest status text for the page to show.
 void weread_status_text(char* out, size_t cap);
@@ -168,6 +175,11 @@ void weread_reader_close(void);
 /// 锁屏或关机前由主循环调用：等在途上传，最多 ms 毫秒。
 /// Called by the main loop before locking or powering down: wait for the in-flight upload, at most ms.
 void weread_wait_upload(uint32_t ms);
+/// 传书页在启动热点、联网或扫描前轮询，直到后台彻底让出驱动（不阻塞界面）。
+/// Poll before starting transfer, joining or scanning; succeeds once the worker releases the entire radio.
+bool weread_transfer_radio_acquire(void);
+/// 传书页停止驱动后释放请求，也可撤回尚未取得的所有权。/ Release after transfer teardown, or withdraw an unfinished claim.
+void weread_transfer_radio_release(void);
 /// 保存进度并停用网络，成功才可休眠。/ Checkpoint reading and stop the radio before standby.
 bool weread_prepare_standby(void);
 /// 休眠结束后恢复后台任务。/ Release the worker after waking.

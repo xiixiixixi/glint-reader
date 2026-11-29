@@ -72,6 +72,29 @@ static void qr_regression(app_ctx_t* ctx) {
     test_qr_encodes=0;
     ctx->now_ms=0;
 }
+static void radio_handoff_regression(app_ctx_t* ctx) {
+    on_enter(ctx);
+    test_radio_busy = true;
+    assert(on_tick(ctx) == APP_REDRAW_NONE && s_start_pending && !s_session_started);
+    assert(test_radio_claimed);
+    tap(ctx, control_rect(1));
+    assert(s_scan_pending);
+    assert(on_tick(ctx) == APP_REDRAW_NONE && s_scan_pending);
+    int releases = test_releases;
+    transfer_on_exit(ctx);
+    assert(!test_radio_claimed && test_releases == releases + 1);
+    on_enter(ctx);
+    assert(on_tick(ctx) == APP_REDRAW_NONE && s_start_pending);
+    test_radio_busy = false;
+    on_tick(ctx);
+    assert(test_radio_claimed && s_session_started);
+    tap(ctx, control_rect(1));
+    assert(s_scan_pending && test_radio_claimed);
+    on_tick(ctx);
+    assert(!s_scan_pending && s_network_count && test_radio_claimed);
+    transfer_on_exit(ctx);
+    assert(!test_radio_claimed && test_releases == releases + 2);
+}
 int main(void) {
     assert(book_file_changed("/flash/books/test.txt") == ESP_OK && test_index_removals == 0);
     assert(book_file_changed("/sdcard/books/test.txt") == ESP_OK && test_index_removals == 1);
@@ -80,6 +103,7 @@ int main(void) {
     test_index_failure = false;
     uint8_t fb = 0;
     app_ctx_t ctx = {.fb = &fb};
+    radio_handoff_regression(&ctx);
     on_enter(&ctx);
     on_tick(&ctx);
     assert(test_qr_encodes == 0);

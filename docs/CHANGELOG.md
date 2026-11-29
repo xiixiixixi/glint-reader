@@ -3,6 +3,11 @@
 按日期和作者简述对用户可见的功能变化；详细实现历史见 Git。使用方法见 [README](../README.zh-CN.md)。
 User-visible changes by date and author; Git retains implementation history. See [README](../README.md) for usage.
 
+## v0.2.0 · 网页安装与字库下载
+
+- 电脑浏览器可以直接连接小纸并安装固件，安装页自动选择所需文件与写入位置。
+- 在「设置 → 字体」点击「下载完整字库」，小纸会把寒蝉端黑体下载到存储卡并校验。
+
 ## v0.1.0 · 微光首次公开版
 
 - 首页集中微信书架、云端今日阅读和本机上传回执。导入自己的电子书也能离线读，阅读位置各自保存。

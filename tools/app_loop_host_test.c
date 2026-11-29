@@ -26,6 +26,8 @@ static int home_enters, home_renders, rendered_leaf, second_leaf;
 static app_desc_t first, second, third;
 static bool full_tick, lock_due, font_due;
 static bool network_busy, pmu_short;
+static bool has_network_io(void) { return true; }
+static bool no_network_io(void) { return false; }
 static int standbys, shutdowns, standby_prepares, standby_resumes, upload_waits;
 static app_power_action_t requested_power, rendered_power_failure;
 static int64_t time_offset, time_step;
@@ -197,6 +199,12 @@ int main(void) {
     assert(fulls == 2 && mode == 0 && enters == 1);
     reset();first.blocks_idle_sleep=true;requested_power=APP_POWER_STANDBY;add(100,400,1,0);run();
     assert(standbys==1&&enters==2&&exits==1&&standby_resumes==1);
+    reset();first.has_active_io=has_network_io;requested_power=APP_POWER_STANDBY;add(100,400,1,0);run();
+    assert(standbys==1&&enters==2&&exits==1);
+    reset();first.has_active_io=no_network_io;requested_power=APP_POWER_STANDBY;add(100,400,1,0);run();
+    assert(standbys==1&&enters==1&&exits==0);
+    reset();first.has_active_io=has_network_io;time_step=((int64_t)APP_AUTO_SLEEP_MS+1)*1000;lock_due=true;pmu_short=false;
+    add(0,0,0,0);add(0,0,0,0);run();assert(!standbys&&!exits);
     reset();network_busy=true;requested_power=APP_POWER_STANDBY;add(100,400,1,0);run();
     assert(!standbys&&!shutdowns&&standby_prepares==1&&!standby_resumes&&rendered_power_failure==APP_POWER_STANDBY);
     assert(fulls == 1 && mode == 1);

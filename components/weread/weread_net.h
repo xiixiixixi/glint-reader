@@ -36,6 +36,8 @@ void weread_net_down(void);
 /// Network idle: stay associated and switch to power save; the next weread_net_up() turns it off.
 /// 切到省电；已经在省电时什么都不做。返回这次是否真的切了。/ Switch to power save; nothing if already there. True when it switched now.
 bool weread_net_idle(void);
+/// 另一个站点握手前释放旧的 TLS 缓冲。/ Release cached TLS buffers before connecting to another host.
+void weread_net_release_http(void);
 bool weread_net_is_up(void);
 
 /// 取消标志的地址：后台任务置 true 后，连接等待与传输在下一个检查点以 WR_ERR_CANCEL 退出。

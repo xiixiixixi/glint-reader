@@ -18,6 +18,8 @@ set(main_requires
     esp_driver_gpio
     esp_driver_usb_serial_jtag
     esp_app_format
+    esp_http_client
+    mbedtls
 )
 idf_component_register(
     SRCS
@@ -62,6 +64,8 @@ idf_component_register(
         "apps/app_selftest.c"
         "apps/app_key.c"
         "font/ttf_font.c"
+        "font/font_download.c"
+        "font/font_download_net.c"
         "factory/pmu_selftest.c"
         "factory/vcom_setup.c"
     REQUIRES ${main_requires}
@@ -72,4 +76,5 @@ idf_component_register(
         "assets/brand_icon_4bpp.bin"
         "assets/builtin.ttf"
         "assets/reading.md"
+        "../sdcard/fonts/OFL.txt"
 )

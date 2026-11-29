@@ -63,14 +63,15 @@ const char* app_settings_font_path(void) {
     return s_font;
 }
 
-void app_settings_set_font_path(const char* path) {
+bool app_settings_set_font_path(const char* path) {
     if (path == NULL) path = "";
-    strlcpy(s_font, path, sizeof(s_font));
+    if (strcmp(s_font, path) == 0) return true;
     nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_str(h, NVS_KEY_FONT, s_font);
-    nvs_commit(h);
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    bool saved = nvs_set_str(h, NVS_KEY_FONT, path) == ESP_OK && nvs_commit(h) == ESP_OK;
     nvs_close(h);
+    if (saved) strlcpy(s_font, path, sizeof(s_font));
+    return saved;
 }
 
 static bool nvs_put_u8(const char* key, uint8_t value) {

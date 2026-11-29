@@ -260,6 +260,7 @@ static bool enter_networks(void) {
 // Present the scan notice first, scan synchronously next tick, and do not poll stopped transfer state in the editor.
 static app_redraw_t network_ui_tick(app_ctx_t* ctx) {
     if (s_view != TRANSFER_NETWORKS || s_forget_confirm || !s_scan_pending || ctx->consumed) return APP_REDRAW_NONE;
+    if (!weread_transfer_radio_acquire()) return APP_REDRAW_NONE;
     s_scan_pending = false;
     s_network_count = s_network_page = 0;
     esp_err_t err = read_pico_transfer_scan_wifi(s_networks, &s_network_count);
@@ -529,6 +530,7 @@ static void transfer_on_exit(app_ctx_t* ctx) {
     clear_password();
     s_scan_pending = false;
     stop_session();
+    weread_transfer_radio_release();
     ttf_font_suspend_sd(false);
     display_set_bulk_io(false);
     guard_draw_result(ctx->hl, update_display_white(ctx->hl));
@@ -552,6 +554,7 @@ static esp_err_t book_file_changed(const char* path) {
 static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (s_view != TRANSFER_HOME) return network_ui_tick(ctx);
     if (s_start_pending) {
+        if (!weread_transfer_radio_acquire()) return APP_REDRAW_NONE;
         s_start_pending = false;
         if (s_font_error != ESP_OK) s_font_error = ttf_font_suspend_sd(true);
         esp_err_t err = s_font_error == ESP_OK ? book_store_upload_root(&s_root) : s_font_error;

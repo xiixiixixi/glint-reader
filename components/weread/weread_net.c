@@ -140,13 +140,17 @@ static void on_event(void* arg, esp_event_base_t base, int32_t id, void* data) {
     }
 }
 
-// 必须在内部栈上执行：停止 Wi-Fi 会读写 flash 里的射频校准数据。
-// Must run on an internal stack: stopping Wi-Fi reads and writes the RF calibration data in flash.
-static void wifi_down(void) {
+void weread_net_release_http(void) {
     if (s_client) {
         esp_http_client_cleanup(s_client);
         s_client = NULL;
     }
+}
+
+// 必须在内部栈上执行：停止 Wi-Fi 会读写 flash 里的射频校准数据。
+// Must run on an internal stack: stopping Wi-Fi reads and writes the RF calibration data in flash.
+static void wifi_down(void) {
+    weread_net_release_http();
     if (s_started) {
         esp_wifi_stop();
         s_started = false;
@@ -340,6 +344,12 @@ volatile bool* weread_net_cancel_flag(void) {
 }
 
 esp_err_t weread_net_up(void) {
+    if (s_up && !(xEventGroupGetBits(s_events) & k_bit_got_ip)) {
+        // 路由器短暂断开后旧连接已经失效；重试必须重新关联并取得地址。
+        // The previous link is stale after an outage. A retry must reassociate and reacquire an address.
+        weread_net_down();
+        if (s_up || cancelled()) return ESP_ERR_INVALID_STATE;
+    }
     if (s_up) {
         if (s_ps_saved) {
             esp_wifi_set_ps(WIFI_PS_NONE);
