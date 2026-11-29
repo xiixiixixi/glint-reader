@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#efeffa">
+  <meta name="description" content="用一根数据线，在浏览器里为小纸 Pico 安装 Glint 微光阅读固件。">
+  <title>给小纸安装微光 · Glint</title>
+  <link rel="icon" href="./cat.webp" type="image/webp">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./install.js"></script>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <a class="brand" href="./" aria-label="微光安装首页"><b lang="en">Glint</b><span>微光</span></a>
+      <a class="project" href="https://github.com/xiixiixixi/glint-reader">项目主页 <span aria-hidden="true">↗</span></a>
+    </header>
+    <main>
+      <section class="hero" aria-labelledby="title">
+        <div class="hero-content">
+          <p class="version">小纸 Pico 阅读固件 <span>·</span> {{VERSION}}</p>
+          <h1 id="title">给小纸<br>装上微光<span class="period">。</span></h1>
+          <p class="lead">把已开机的小纸用数据线接到电脑。点下方按钮，选中小纸的串口，网页就会开始安装。</p>
+          <div class="controls">
+            <button type="button" id="install" data-version="{{VERSION}}" disabled>连接小纸并安装 <span aria-hidden="true">→</span></button>
+            <p id="status" role="status" aria-live="polite">正在准备安装工具…</p>
+            <progress id="progress" max="100" hidden aria-label="安装进度"></progress>
+          </div>
+          <noscript>请在浏览器中启用 JavaScript（网页脚本）后刷新，再连接小纸。</noscript>
+        </div>
+        <img class="cat" src="./cat.webp" width="500" height="430" alt="微光的缺耳黑猫">
+      </section>
+      <section class="notes" aria-label="安装说明">
+        <section>
+          <h2>第一次换系统？</h2>
+          <p>网页只写入小纸的系统区域。若旧系统把书存在机身里，先导出想保留的书。存储卡上的书可以留在卡里。</p>
+        </section>
+        <section>
+          <h2>装好以后</h2>
+          <p>看到黑猫和首页就可以拔线。{{FONT_INSTRUCTIONS}}</p>
+        </section>
+      </section>
+    </main>
+    <footer>
+      <a href="https://github.com/xiixiixixi/glint-reader/blob/main/docs/INSTALL.md">安装帮助</a>
+      <a href="https://github.com/xiixiixixi/glint-reader/releases/tag/{{VERSION}}">下载固件包</a>
+      <a href="https://github.com/espressif/esptool-js">刷写工具</a>
+    </footer>
+  </div>
+</body>
+</html>

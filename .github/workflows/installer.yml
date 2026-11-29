@@ -1,0 +1,46 @@
+name: Publish web installer
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: glint-web-installer
+  cancel-in-progress: false
+
+jobs:
+  assemble:
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the current public release and pinned web flasher
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir inputs
+          tag=$(gh release view --json tagName --jq .tagName)
+          gh release download "$tag" --dir inputs -p Glint-reader.zip -p SHA256SUMS.txt
+          (cd inputs && sha256sum --ignore-missing --check SHA256SUMS.txt)
+          curl --fail --location --retry 3 --output inputs/esptool.tgz https://registry.npmjs.org/esptool-js/-/esptool-js-0.7.1.tgz
+          python3 tools/build_installer_site.py --tag "$tag" --firmware inputs/Glint-reader.zip --esptool inputs/esptool.tgz --output _site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    needs: assemble
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish site
+        id: deployment
+        uses: actions/deploy-pages@v4
