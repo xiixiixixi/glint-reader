@@ -12,6 +12,11 @@ function confirmLeaving(event) {
   event.returnValue = "";
 }
 
+// 小纸的原生 USB 串口需要完整的复位脉冲。/ Pulse reset on the onboard USB Serial/JTAG bridge.
+function restartReader(loader) {
+  return loader.after("custom_reset", false, "D0|R1|W200|R0|W200");
+}
+
 async function fetchFile(path) {
   const response = await fetch(path);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -91,14 +96,14 @@ async function install() {
     }
     progress.value = 100;
     try {
-      await loader.after("hard_reset");
+      await restartReader(loader);
       show("安装完成。小纸正在重启，看到黑猫和首页后就可以拔线。");
     } catch {
       show("固件已写入并校验通过。请断开数据线，重新开启小纸。");
     }
   } catch (error) {
     if (canRestart) {
-      try { await loader.after("hard_reset"); } catch { /* 连接已经断开。/ The port may be gone. */ }
+      try { await restartReader(loader); } catch { /* 连接已经断开。/ The port may be gone. */ }
     }
     if (error.name === "NotFoundError" && !transport) {
       show("尚未选择小纸。确认设备已开机、数据线可传数据，然后再次点连接。");

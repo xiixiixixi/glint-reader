@@ -7,8 +7,8 @@
   <meta name="description" content="用一根数据线，在浏览器里为小纸 Pico 安装 Glint 微光阅读固件。">
   <title>给小纸安装微光 · Glint</title>
   <link rel="icon" href="./cat.webp" type="image/webp">
-  <link rel="stylesheet" href="./style.css">
-  <script type="module" src="./install.js"></script>
+  <link rel="stylesheet" href="./style.css?v={{VERSION}}">
+  <script type="module" src="./install.js?v={{VERSION}}"></script>
 </head>
 <body>
   <div class="page">
@@ -46,6 +46,7 @@
       <a href="https://github.com/xiixiixixi/glint-reader/blob/main/docs/INSTALL.md">安装帮助</a>
       <a href="https://github.com/xiixiixixi/glint-reader/releases/tag/{{VERSION}}">下载固件包</a>
       <a href="https://github.com/espressif/esptool-js">刷写工具</a>
+      <a href="./third-party.txt">开源许可</a>
     </footer>
   </div>
 </body>

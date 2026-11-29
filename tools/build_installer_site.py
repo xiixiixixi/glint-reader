@@ -10,6 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL_SHA256 = "2fec38259eaeb65aacfac87806625c2da6d2296da59c6dfaee7debba9f63f6b9"
+# 更换分区表前须复核升级是否保留用户数据。/ Review upgrade compatibility before changing this layout.
+PARTITION_SHA256 = "205e21ddff471bce79c29a846bd04a48854cb42d406c784405d4c8e3ec1e6061"
 
 # 固定型号和分区边界，禁止覆盖设置或书籍。/ Enforce model and partition boundaries.
 LAYOUT = [
@@ -33,6 +35,8 @@ def load_parts(archive):
         data = archive.read(name)
         if not data or len(data) % 4 or offset + len(data) > end:
             raise ValueError(f"Image outside its partition: {name}")
+        if offset == 0x8000 and hashlib.sha256(data).hexdigest() != PARTITION_SHA256:
+            raise ValueError("Unexpected Read Pico partition table")
         if offset in (0, 0x10000):
             if data[:1] != b"\xe9" or data[2:4] != b"\x02\x4f" or data[12:14] != b"\x09\0":
                 raise ValueError(f"Expected ESP32-S3 DIO 80 MHz 16 MB header: {name}")
