@@ -332,12 +332,12 @@ static size_t encode_shards(const char* plain, size_t plain_len, size_t parts, u
 }
 
 static void test_shards(void) {
-    static const uint8_t tail[] = {0x44, 0x51, 0x6f, 0x3d};
+    static const uint8_t tail[] = {'T', 'e', 's', 't'};
     uint32_t pos[10];
-    // 真实样本：编码后 8560 字节，尾部 44516f3d，得到三对位置。
-    // Real sample: 8560 encoded bytes, tail 44516f3d, three position pairs.
-    CHECK(wr_swap_positions(8560, tail, 4, pos) == 6);
-    CHECK(pos[0] == 1361 && pos[1] == 3615 && pos[2] == 5205 && pos[3] == 2054 && pos[4] == 4353 && pos[5] == 3534);
+    // 用固定的测试字符和长度验证交换位置。
+    // Known positions for an artificial encoded length and tail.
+    CHECK(wr_swap_positions(8192, tail, sizeof(tail), pos) == 6);
+    CHECK(pos[0] == 5392 && pos[1] == 3925 && pos[2] == 5381 && pos[3] == 3815 && pos[4] == 5137 && pos[5] == 1374);
     CHECK(wr_swap_positions(10, NULL, 0, pos) == 2 && pos[0] == 0 && pos[1] == 2);
     CHECK(wr_swap_positions(3, NULL, 0, pos) == 0);
     CHECK(wr_swap_positions(20, tail, 4, pos) == 0);
@@ -467,7 +467,7 @@ static void test_parse(void) {
 
     CHECK(wr_json_error_code(k_no_user, sizeof(k_no_user) - 1, &err) && err == -2010);
     CHECK(wr_json_error_code(k_code_text, sizeof(k_code_text) - 1, &err) && err == -2012);
-    CHECK(!wr_json_error_code("1D68EE7897458948684E6A261780004A", 32, &err));
+    CHECK(!wr_json_error_code("4D118A404955448D5064ADA578EC0994", 32, &err));
     CHECK(wr_is_empty_object("  {}\n", 5) && wr_is_empty_object("{}", 2));
     CHECK(!wr_is_empty_object("{\"a\":1}", 7) && !wr_is_empty_object("{", 1) && !wr_is_empty_object("", 0));
 
@@ -536,8 +536,45 @@ static void test_parse(void) {
 
 /* ---- 合成分片 / Synthetic known-answer shards ---- */
 
+// A long, self-contained chapter list exercises metadata-only reads and a full index.
+static void test_large_toc(void) {
+    enum { chapters = 750, capacity = chapters * 72 + 256 };
+    const char prefix[] = "window.__INITIAL_STATE__={\"reader\":{\"bookInfo\":{\"bookId\":\"fixture-book\","
+                          "\"title\":\"Test book\",\"format\":\"txt\"},\"chapterInfos\":[";
+    char* page = malloc(capacity);
+    wr_toc_entry_t* toc = calloc(chapters, sizeof(*toc));
+    CHECK(page && toc);
+    if (page && toc) {
+        size_t used = sizeof(prefix) - 1;
+        memcpy(page, prefix, used);
+        for (unsigned i = 0; i < chapters; ++i) {
+            int written = snprintf(page + used, capacity - used,
+                                   "%s{\"chapterUid\":%u,\"chapterIdx\":%u,\"wordCount\":%u}",
+                                   i ? "," : "", 1000 + i, i + 1, 20 + i);
+            if (written < 0 || (size_t)written >= capacity - used) break;
+            used += (size_t)written;
+        }
+        const char suffix[] = "]}};";
+        if (capacity - used >= sizeof(suffix)) {
+            memcpy(page + used, suffix, sizeof(suffix));
+            used += sizeof(suffix) - 1;
+            wr_book_info_t info;
+            size_t count = 0;
+            CHECK(wr_parse_reader_page(page, used, &info, NULL, 0, &count) && count == chapters);
+            CHECK(info.txt_format);
+            CHECK(wr_parse_reader_page(page, used, &info, toc, chapters, &count) && count == chapters);
+            CHECK(toc[0].uid == 1000 && toc[0].idx == 1 && toc[0].words == 20);
+            CHECK(toc[chapters - 1].uid == 1000 + chapters - 1 && toc[chapters - 1].idx == chapters);
+        } else {
+            CHECK(false);
+        }
+    }
+    free(toc);
+    free(page);
+}
+
 static void test_fixtures(void) {
-    // Independent vectors combine digest validation, shard reordering and text conversion.
+    // Fixed vectors exercise digest validation, shard decoding and text conversion.
     {
         static const char* const chunks[] = {
             "2D9734103476B2026E635653FFAE4787XPGh0b74-PGvZJHk-PGg48uivlei",
@@ -1271,6 +1308,7 @@ int main(void) {
     test_mem_hooks();
     test_cloud_progress();
     test_cloud_reading_today();
+    test_large_toc();
     test_fixtures();
     printf("%d checks, %d failed\n", s_total, s_failed);
     return s_failed ? 1 : 0;

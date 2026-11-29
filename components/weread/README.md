@@ -38,6 +38,8 @@ Threading: the worker task only networks and computes; every TF card access stay
 
 ## 在电脑上验证 / Verify on a computer
 
+试读或下载前，将 `BOOK_ID`（书号）设为你要打开的微信读书书号。
+
 ```sh
 cd components/weread/host
 make test          # 用内置合成样本运行单元测试 / unit tests with synthetic fixtures
@@ -46,7 +48,7 @@ make cli           # 构建 weread_cli（需要系统 libcurl）/ build weread_c
 ./build/weread_cli anon "$BOOK_ID" 1          # 不登录，取一章免费试读 / fetch a free preview chapter without login
 ./build/weread_cli login                   # 终端里显示二维码；会话存 ~/.weread/session / QR in the terminal; session in ~/.weread/session
 ./build/weread_cli shelf                   # 列出书架 / list the shelf
-./build/weread_cli book <bookId> --count 5 # 下载前 5 章到 /tmp/weread_books / download chapters to /tmp/weread_books
+./build/weread_cli book "$BOOK_ID" --count 5 # 下载前 5 章到 /tmp/weread_books / download chapters to /tmp/weread_books
 ```
 
 命令行工具与设备共用同一份客户端、缓存与协议代码。/ The CLI runs the same client, cache and protocol code as the device.
