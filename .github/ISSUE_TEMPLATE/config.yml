@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Glint 私密安全报告
+    url: https://github.com/xiixiixixi/glint-reader/security/advisories/new
+    about: 私下报告隐私、凭据或设备安全问题
+  - name: 小纸硬件购买、保修与维修
+    url: https://dot.mindreset.tech/docs/contact
+    about: 联系 MindReset 原厂处理硬件售后

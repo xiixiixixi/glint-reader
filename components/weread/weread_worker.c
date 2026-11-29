@@ -1,0 +1,1507 @@
+/*
+ * SPDX-FileCopyrightText: 2026 xiixiixixi
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * 微信读书后台任务与阅读器钩子。
+ *
+ * 分工：后台任务只做联网与内存运算（登录、书架、取章、上传）；所有 TF 卡读写都在界面线程
+ * （章节落盘、待上传表、索引、书架缓存）。这份固件的文件系统不可重入，这样分才不会和
+ * 字体文件、原厂阅读器抢卡。
+ *
+ * 线程间只经由 s_shared 交换：持 s_mutex 做短临界区，绝不持锁碰卡。
+ *
+ * 计时与上报：阅读时只在内存里累计，按位置变化或 15 秒落盘；上传前把待传秒数“领取”到
+ * 在途并落盘，传完再结算。于是重启后结果未知的在途秒数直接丢弃——宁可少算，不重复上报。
+ *
+ * 休眠：界面保存阅读进度后等待后台任务停用网络；未完成的任务醒来后继续处理。
+ *
+ * WeRead worker task and reader hooks.
+ *
+ * Split: the worker task does networking and in-memory work only (login, shelf,
+ * chapters, uploads); every TF card access stays on the UI thread (writing
+ * chapters, pending reports, indexes, the shelf cache). The firmware's
+ * filesystem is not reentrant, so this keeps the card from being shared with
+ * the font files or the stock reader.
+ *
+ * Threads exchange data only through s_shared: short critical sections under
+ * s_mutex, and never the card while holding it.
+ *
+ * Time and reports: reading time accumulates in memory and is saved on
+ * position changes or every 15 seconds. Before an upload the pending seconds
+ * are claimed into in-flight and saved, then settled afterwards. In-flight
+ * seconds with an unknown outcome after a restart are dropped: under-count
+ * rather than report twice.
+ *
+ * Standby: the UI checkpoints reading progress and waits for the worker to
+ * shut down the radio. The worker handles queued requests after wake.
+ */
+
+#include "weread.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <time.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "cJSON.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "read_pico_sd.h"
+#include "read_pico_transfer.h"
+#include "weread_client.h"
+#include "weread_net.h"
+#include "wr_mem.h"
+
+#define TAG "weread"
+
+#define WR_NET_IDLE_MS 15000
+#define WR_SLEEP_JUMP_MS 3000
+#define WR_STANDBY_WAIT_MS 3000
+#define WR_STANDBY_LOGIN_GRACE_MS 350
+#define WR_LOGIN_TIMEOUT_MS (240 * 1000)
+#define WR_RT_CHUNK 30 ///< 每次上报的阅读秒数上限，与网页端 30 秒一报的节奏一致。
+                      ///< Reading seconds per report, matching the web reader's 30-second cadence.
+#define WR_PERSIST_MS 15000
+#define WR_READ_FLUSH_MS (10 * 60 * 1000)
+#define WR_CLOUD_REFRESH_MS (5 * 60 * 1000)
+#define WR_CLOUD_RETRY_MS (60 * 1000)
+#define WR_CLOUD_POST_MIN_MS 10000
+#define WR_TICK_CLAMP_MS 5000
+#define WR_CACHED_MAX 64
+
+enum {
+    REQ_FLUSH = 1u,
+    REQ_SHELF = 2u,
+    REQ_LOGIN = 4u,
+    REQ_DOWNLOAD = 8u,
+    REQ_LOGOUT = 16u,
+    REQ_CLOUD_TODAY = 32u,
+};
+
+typedef enum {
+    STANDBY_RUNNING,
+    STANDBY_REQUESTED,
+    STANDBY_PARKED,
+    STANDBY_FAILED,
+} standby_state_t;
+
+typedef struct {
+    uint32_t generation; ///< 下载批次号；迟到的旧批次章节被界面线程丢弃。
+                         ///< Download batch number; the UI thread drops late chapters of an old batch.
+    uint32_t index;
+    wr_toc_entry_t entry;
+    char* text;
+    size_t len;
+} wr_chapter_item_t;
+
+typedef struct {
+    uint32_t consumed[WR_PENDING_SLOTS];
+    bool position[WR_PENDING_SLOTS];
+    uint64_t confirmed;
+    uint64_t unconfirmed;
+} wr_flush_receipts_t;
+
+/* ---- 共享区 / Shared state ---- */
+
+static struct {
+    uint32_t requests;
+    uint32_t active_job;
+    standby_state_t standby;
+    bool hold_net;
+    bool cancel_job;
+    uint32_t version; ///< 状态或进度有变化时递增，界面据此重绘。/ Bumped on state or progress changes; the page redraws then.
+    weread_state_t state;
+    char status[96];
+    bool has_session;
+    char login_url[192];
+    int64_t login_deadline_ms;
+    wr_pending_store_t pending; ///< 上传任务的输入快照。/ Input snapshot for the upload job.
+    uint32_t flush_seq;
+    uint32_t flush_done;
+    wr_flush_receipts_t receipts;
+    bool settle_fresh;
+    char dl_book_id[WR_BOOK_ID_MAX];
+    uint32_t dl_generation;
+    bool dl_busy; ///< 后台正在执行下载任务。/ The worker is running the download job.
+    bool dl_started;
+    bool dl_fetch_done;
+    wr_book_info_t dl_info;
+    uint32_t dl_total;
+    uint32_t dl_fetched;
+    uint32_t dl_failed;
+    wr_err_t dl_fetch_error;
+    wr_shelf_book_t* shelf; ///< 所有权交给界面线程。/ Ownership passes to the UI thread.
+    size_t shelf_count;
+    char* shelf_body; ///< 原始响应，界面线程写缓存后释放。/ Raw response; the UI thread caches it, then frees.
+    bool shelf_fresh;
+    bool cloud_busy;
+    weread_cloud_today_state_t cloud_state;
+    uint32_t cloud_day;
+    uint64_t cloud_seconds;
+    int64_t cloud_last_ms;
+    int64_t cloud_next_ms;
+} s_shared;
+
+static SemaphoreHandle_t s_mutex;
+static TaskHandle_t s_task;
+static QueueHandle_t s_chapters;
+static wr_client_t s_client; ///< 仅后台任务访问。/ Worker task only.
+static wr_pending_store_t s_flush_pending; ///< 仅后台任务访问。/ Worker task only.
+
+// 后台任务没起来时没有锁，但那时也只有界面线程在跑。
+// Without the worker there is no mutex, but then only the UI thread is running.
+#define LOCK() \
+    do { \
+        if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY); \
+    } while (0)
+#define UNLOCK() \
+    do { \
+        if (s_mutex) xSemaphoreGive(s_mutex); \
+    } while (0)
+
+/* ---- 界面线程状态 / UI-thread state ---- */
+
+static wr_pending_store_t s_store;
+static uint32_t s_store_generation;
+static uint32_t s_flush_generation;
+static bool s_store_readable;
+static bool s_flush_in_progress;
+static bool s_flush_again;
+static struct {
+    bool active;
+    wr_index_t index;
+    int64_t last_tick_ms;
+    int64_t last_persist_ms;
+    int64_t last_flush_ms;
+    uint32_t accumulate_ms;
+    uint32_t unsaved_seconds;
+    wr_position_t position;
+    bool position_valid;
+    bool position_dirty; ///< 位置变了但还没落盘。/ The position changed but is not saved yet.
+} s_reader;
+static wr_shelf_book_t* s_shelf;
+static size_t s_shelf_count;
+static wr_download_t s_dl;
+static wr_book_writer_t s_writer;
+static bool s_writer_open;
+static uint32_t s_dl_generation; ///< 当前下载批次号。/ The current download batch number.
+static bool s_dl_abandon; ///< 离页后把已取回的章节收尾即止。/ After leaving, finish with the chapters fetched so far.
+static uint32_t s_seen_version; ///< 上次界面看到的 version。/ The version last seen by the page.
+typedef struct {
+    char book_id[WR_BOOK_ID_MAX];
+    char path[WR_PATH_MAX];
+} wr_cached_book_t;
+static wr_cached_book_t* s_cached; ///< 首次扫描时从 PSRAM 分配。/ Allocated from PSRAM on the first scan.
+static size_t s_cached_count;
+
+/* ==================== 后台任务 / Worker task ==================== */
+
+static void wake(void) {
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+static bool job_cancelled(void) {
+    return *weread_net_cancel_flag();
+}
+
+static void set_state(weread_state_t state, const char* text) {
+    LOCK();
+    s_shared.state = state;
+    snprintf(s_shared.status, sizeof(s_shared.status), "%s", text);
+    ++s_shared.version;
+    UNLOCK();
+}
+
+static void sync_session_flag(void) {
+    LOCK();
+    s_shared.has_session = wr_client_has_session(&s_client);
+    UNLOCK();
+}
+
+static uint32_t cloud_day_now(void) {
+    uint32_t now = weread_net_platform()->now_s();
+    return now ? wr_beijing_day(now) : 0;
+}
+
+// 调用方持共享锁。/ Caller holds the shared lock.
+static bool queue_cloud_today(void) {
+    if (s_shared.cloud_busy || !s_shared.has_session) return false;
+    s_shared.cloud_busy = true;
+    s_shared.requests |= REQ_CLOUD_TODAY;
+    return true;
+}
+
+// 读到上传回执后提早更新；短间隔合并到首页下一次轮询。
+// Advance the refresh after a confirmed upload; the next home poll combines closely spaced receipts.
+static bool cloud_after_upload(void) {
+    if (!s_shared.cloud_last_ms) return queue_cloud_today();
+    const int64_t earliest = s_shared.cloud_last_ms + WR_CLOUD_POST_MIN_MS;
+    if (esp_timer_get_time() / 1000 >= earliest) return queue_cloud_today();
+    if (earliest < s_shared.cloud_next_ms) s_shared.cloud_next_ms = earliest;
+    return false;
+}
+
+static void fail_state(wr_err_t err, const char* what) {
+    if (err == WR_ERR_CANCEL) return;
+    sync_session_flag();
+    if (err == WR_ERR_AUTH) set_state(WR_STATE_EXPIRED, "登录已过期，请重新扫码");
+    else if (err == WR_ERR_NET) set_state(WR_STATE_ERROR, "网络连接失败，稍后重试");
+    else set_state(WR_STATE_ERROR, what);
+}
+
+// 联网并对时；失败时把原因写进状态。/ Bring the network up and sync the clock; failures become status text.
+static esp_err_t net_ready(void) {
+    set_state(WR_STATE_CONNECTING, "正在连接网络…");
+    esp_err_t err = weread_net_up();
+    if (err == ESP_OK) return err;
+    if (err == ESP_ERR_NOT_FOUND) set_state(WR_STATE_NO_WIFI, "未保存 WiFi，请先在「传书」页配网");
+    else if (err == ESP_ERR_INVALID_STATE) set_state(WR_STATE_ERROR, "传书服务正在使用网络");
+    else if (err != ESP_ERR_TIMEOUT || !job_cancelled()) set_state(WR_STATE_ERROR, "网络连接失败，请检查 WiFi");
+    return err;
+}
+
+static void do_logout(void) {
+    wr_client_init(&s_client, weread_net_platform(), NULL);
+    weread_net_session_clear();
+    LOCK();
+    s_shared.has_session = false;
+    s_shared.cloud_state = WR_CLOUD_TODAY_IDLE;
+    s_shared.cloud_day = 0;
+    s_shared.cloud_seconds = 0;
+    s_shared.cloud_last_ms = 0;
+    s_shared.cloud_next_ms = 0;
+    UNLOCK();
+    set_state(WR_STATE_LOGIN, "已退出登录，请扫码");
+}
+
+static void do_cloud_today(void) {
+    uint32_t day = 0;
+    uint64_t seconds = 0;
+    wr_err_t err = WR_ERR_AUTH;
+    if (wr_client_has_session(&s_client)) {
+        err = weread_net_up() == ESP_OK ? wr_reading_today_fetch(&s_client, &day, &seconds) : WR_ERR_NET;
+    }
+    const uint32_t today = cloud_day_now();
+    if (err == WR_OK && day != today) err = WR_ERR_CLOCK;
+    weread_cloud_today_state_t state = WR_CLOUD_TODAY_UNAVAILABLE;
+    if (err == WR_OK) state = WR_CLOUD_TODAY_READY;
+    else if (err == WR_ERR_AUTH) state = WR_CLOUD_TODAY_LOGIN;
+    else if (err == WR_ERR_NEEDS_KEY) state = WR_CLOUD_TODAY_NEEDS_KEY;
+    LOCK();
+    s_shared.cloud_busy = false;
+    s_shared.cloud_state = state;
+    s_shared.cloud_day = today;
+    s_shared.cloud_seconds = err == WR_OK ? seconds : 0;
+    s_shared.cloud_last_ms = esp_timer_get_time() / 1000;
+    s_shared.cloud_next_ms = s_shared.cloud_last_ms + (err == WR_OK ? WR_CLOUD_REFRESH_MS : WR_CLOUD_RETRY_MS);
+    UNLOCK();
+    if (err == WR_OK) ESP_LOGI(TAG, "cloud reading today: %" PRIu64 " seconds", seconds);
+    else if (err != WR_ERR_CANCEL) ESP_LOGI(TAG, "cloud reading today unavailable: %s", wr_strerror(err));
+}
+
+static wr_err_t verify_position(const wr_pending_t* slot, const char* uid) {
+    wr_cloud_progress_t cloud;
+    wr_err_t err = wr_progress_fetch(&s_client, slot->book_id, &cloud);
+    if (err != WR_OK) {
+        ESP_LOGW(TAG, "cloud progress %s: unreadable", slot->book_title);
+        return err;
+    }
+    ESP_LOGI(TAG, "cloud progress %s: %u.%02u%%, chapter %s offset %u; reported chapter %llu offset %u, %u%%",
+             slot->book_title, (unsigned)(cloud.percent_x100 / 100), (unsigned)(cloud.percent_x100 % 100),
+             cloud.chapter_uid, (unsigned)cloud.chapter_offset, (unsigned long long)slot->chapter_uid,
+             (unsigned)slot->chapter_offset, (unsigned)slot->progress);
+    if (cloud.has_chapter_offset && !strcmp(cloud.chapter_uid, uid) && cloud.chapter_offset == slot->chapter_offset) {
+        return WR_OK;
+    }
+    return WR_ERR_PROTO;
+}
+
+// 用当前章节的新票据先登记、再上报。只有云端位置读回一致时，才结清位置。
+// Enter and report with fresh chapter tickets. Clear a pending position only after matching readback.
+static wr_err_t upload_slot(const wr_pending_t* slot, wr_flush_receipts_t* receipts, int i) {
+    char uid[24];
+    snprintf(uid, sizeof(uid), "%llu", (unsigned long long)slot->chapter_uid);
+    wr_book_t book = {0};
+    snprintf(book.info.book_id, sizeof(book.info.book_id), "%s", slot->book_id);
+    wr_err_t err = wr_book_refresh(&s_client, &book, uid);
+    if (err != WR_OK) return err;
+    wr_read_params_t params = {
+        .book_id = slot->book_id,
+        .chapter_uid = uid,
+        .summary = slot->summary,
+        .psvts = book.info.psvts,
+        .pclts = book.info.pclts,
+        .token = book.info.token,
+        .chapter_idx = slot->chapter_idx,
+        .chapter_offset = slot->chapter_offset,
+        .progress = slot->progress,
+    };
+    err = wr_read_report(&s_client, &params);
+    if (err != WR_OK) return err;
+    uint32_t remaining = slot->inflight;
+    uint32_t confirmed = 0;
+    uint32_t unconfirmed = 0;
+    params.report = true;
+    do {
+        uint32_t rt = remaining > WR_RT_CHUNK ? WR_RT_CHUNK : remaining;
+        params.rt = rt;
+        err = wr_read_report(&s_client, &params);
+        // 回执丢失时只扣掉可能已经计入的这一笔，留着尚未发送的秒数。
+        // If an acknowledgment was lost, consume only that possibly counted chunk and retain unsent seconds.
+        if (err == WR_OK) confirmed += rt;
+        if (err == WR_ERR_UNCERTAIN) unconfirmed = rt;
+        if (err != WR_OK) break;
+        remaining -= rt;
+        if (remaining) vTaskDelay(1);
+    } while (remaining);
+    receipts->consumed[i] = confirmed + unconfirmed;
+    receipts->confirmed += confirmed;
+    receipts->unconfirmed += unconfirmed;
+    if (receipts->consumed[i]) {
+        ESP_LOGI(TAG, "time report %s: %u seconds confirmed, %u seconds unconfirmed", slot->book_title,
+                 (unsigned)confirmed, (unsigned)unconfirmed);
+    }
+    if (slot->position_dirty && !job_cancelled()) {
+        wr_err_t verified = verify_position(slot, uid);
+        receipts->position[i] = verified == WR_OK;
+        if (err == WR_OK) err = verified;
+    }
+    return err;
+}
+
+static void do_flush(void) {
+    uint32_t seq;
+    LOCK();
+    s_flush_pending = s_shared.pending;
+    seq = s_shared.flush_seq;
+    UNLOCK();
+    wr_flush_receipts_t receipts = {0};
+    wr_err_t final = WR_OK;
+    ESP_LOGI(TAG, "flush %u start", (unsigned)seq);
+    if (!wr_client_has_session(&s_client)) {
+        final = WR_ERR_AUTH;
+        set_state(WR_STATE_LOGIN, "未登录，进度将在登录后上传");
+    } else if (net_ready() == ESP_OK) {
+        set_state(WR_STATE_READY, "正在上传进度…");
+        for (int i = 0; i < WR_PENDING_SLOTS; ++i) {
+            const wr_pending_t* slot = &s_flush_pending.slots[i];
+            if (!slot->in_use || (!slot->inflight && !slot->position_dirty)) continue;
+            wr_err_t err = upload_slot(slot, &receipts, i);
+            if (err == WR_OK) continue;
+            final = err;
+            // 需要重新登录或网络断了就停，剩下的留给下次。
+            // Stop on a login or network failure; the rest waits for the next round.
+            if (err != WR_ERR_PROTO) break;
+        }
+        if (final == WR_OK) set_state(WR_STATE_READY, "进度已上传");
+        else if (final != WR_ERR_CANCEL) fail_state(final, "上传失败，稍后重试");
+    } else {
+        final = job_cancelled() ? WR_ERR_CANCEL : WR_ERR_NET;
+    }
+    LOCK();
+    s_shared.receipts = receipts;
+    s_shared.settle_fresh = true;
+    s_shared.flush_done = seq;
+    ++s_shared.version;
+    bool cloud_queued = receipts.confirmed && cloud_after_upload();
+    UNLOCK();
+    if (cloud_queued) wake();
+    ESP_LOGI(TAG, "flush %u done: %s", (unsigned)seq, wr_strerror(final));
+}
+
+static void do_shelf(void) {
+    if (!wr_client_has_session(&s_client)) {
+        set_state(WR_STATE_LOGIN, "未登录，请扫码登录");
+        return;
+    }
+    if (net_ready() != ESP_OK) return;
+    char* body = NULL;
+    size_t len = 0;
+    wr_err_t err = wr_shelf_fetch(&s_client, &body, &len);
+    if (err != WR_OK) {
+        fail_state(err, "书架同步失败");
+        return;
+    }
+    wr_shelf_book_t* books = NULL;
+    size_t count = 0;
+    if (!wr_parse_shelf(body, len, &books, &count)) {
+        free(body);
+        free(books);
+        set_state(WR_STATE_ERROR, "书架数据无法解析");
+        return;
+    }
+    LOCK();
+    // 上一份还没被界面线程取走就直接丢弃。
+    // A handoff the UI thread has not taken yet is simply dropped.
+    free(s_shared.shelf);
+    free(s_shared.shelf_body);
+    s_shared.shelf = books;
+    s_shared.shelf_count = count;
+    s_shared.shelf_body = body;
+    s_shared.shelf_fresh = true;
+    UNLOCK();
+    set_state(WR_STATE_READY, "书架已同步");
+}
+
+static void do_login(void) {
+    char qr[192];
+    wr_err_t err = wr_login_begin(&s_client, qr, sizeof(qr));
+    if (err == WR_ERR_NET) {
+        // 网络没起来就先联网；失败原因已经写进状态，这里不再覆盖。
+        // Bring the network up first; the reason is already in the status, so do not overwrite it.
+        if (net_ready() != ESP_OK) return;
+        err = wr_login_begin(&s_client, qr, sizeof(qr));
+    }
+    if (err != WR_OK) {
+        fail_state(err, "无法发起登录，请重试");
+        return;
+    }
+    LOCK();
+    snprintf(s_shared.login_url, sizeof(s_shared.login_url), "%s", qr);
+    s_shared.login_deadline_ms = esp_timer_get_time() / 1000 + WR_LOGIN_TIMEOUT_MS;
+    UNLOCK();
+    set_state(WR_STATE_LOGIN, "请用微信读书 App 扫码登录");
+    for (;;) {
+        if (job_cancelled()) {
+            err = WR_ERR_CANCEL;
+            break;
+        }
+        int64_t now = esp_timer_get_time() / 1000;
+        LOCK();
+        int64_t deadline = s_shared.login_deadline_ms;
+        UNLOCK();
+        if (now >= deadline) {
+            err = WR_ERR_AUTH;
+            break;
+        }
+        err = wr_login_poll(&s_client);
+        if (err == WR_OK) break;
+        if (err != WR_ERR_PENDING) break;
+    }
+    LOCK();
+    s_shared.login_url[0] = '\0';
+    UNLOCK();
+    if (err == WR_OK) {
+        sync_session_flag();
+        LOCK();
+        s_shared.requests |= REQ_SHELF;
+        s_shared.cloud_state = WR_CLOUD_TODAY_IDLE;
+        s_shared.cloud_day = 0;
+        s_shared.cloud_seconds = 0;
+        s_shared.cloud_last_ms = 0;
+        s_shared.cloud_next_ms = 0;
+        UNLOCK();
+        wake();
+        return;
+    }
+    if (err == WR_ERR_CANCEL) {
+        sync_session_flag();
+        LOCK();
+        weread_state_t state = s_shared.has_session ? WR_STATE_READY : WR_STATE_LOGIN;
+        UNLOCK();
+        set_state(state, s_shared.has_session ? "已取消登录" : "未登录，请扫码登录");
+    } else if (err == WR_ERR_AUTH) {
+        set_state(WR_STATE_EXPIRED, "二维码已过期，请重新登录");
+    } else {
+        fail_state(err, "登录失败，请重试");
+    }
+}
+
+static void do_download(void) {
+    char book_id[WR_BOOK_ID_MAX];
+    uint32_t generation;
+    LOCK();
+    snprintf(book_id, sizeof(book_id), "%s", s_shared.dl_book_id);
+    generation = s_shared.dl_generation;
+    s_shared.dl_busy = true;
+    UNLOCK();
+    if (!wr_client_has_session(&s_client)) {
+        LOCK();
+        s_shared.dl_fetch_done = true;
+        s_shared.dl_fetch_error = WR_ERR_AUTH;
+        s_shared.dl_busy = false;
+        ++s_shared.version;
+        UNLOCK();
+        set_state(WR_STATE_LOGIN, "未登录，请先扫码登录");
+        return;
+    }
+    wr_book_t book;
+    wr_err_t err = net_ready() == ESP_OK ? wr_book_load(&s_client, book_id, &book) : WR_ERR_NET;
+    if (err != WR_OK) {
+        LOCK();
+        s_shared.dl_fetch_done = true;
+        s_shared.dl_fetch_error = err;
+        s_shared.dl_busy = false;
+        ++s_shared.version;
+        UNLOCK();
+        fail_state(err, "读取目录失败，请重试");
+        return;
+    }
+    LOCK();
+    s_shared.dl_info = book.info;
+    s_shared.dl_total = (uint32_t)book.chapter_count;
+    s_shared.dl_started = true;
+    ++s_shared.version;
+    UNLOCK();
+    ESP_LOGI(TAG, "download %s: %u chapters", book_id, (unsigned)book.chapter_count);
+
+    wr_err_t final = WR_OK;
+    for (size_t i = 0; i < book.chapter_count; ++i) {
+        char* text = NULL;
+        size_t text_len = 0;
+        err = wr_chapter_load(&s_client, &book, i, &text, &text_len);
+        if (err == WR_OK) {
+            // 交给界面线程落盘；它不来取且用户已取消时放弃。批次号必须带上：界面线程只收当前批次的章节。
+            // Hand the chapter to the UI thread; give up if nobody drains and the user cancelled.
+            // The batch number must be set: the UI thread only accepts chapters of the current batch.
+            wr_chapter_item_t item = {
+                .generation = generation, .index = (uint32_t)i, .entry = book.chapters[i], .text = text, .len = text_len};
+            bool queued = false;
+            while (!queued) {
+                queued = xQueueSend(s_chapters, &item, pdMS_TO_TICKS(500)) == pdTRUE;
+                if (queued || !job_cancelled()) continue;
+                free(text);
+                final = WR_ERR_CANCEL;
+                break;
+            }
+            if (final == WR_ERR_CANCEL) break;
+        } else if (err == WR_ERR_CANCEL || err == WR_ERR_AUTH || err == WR_ERR_NET) {
+            final = err;
+            break;
+        } else {
+            // 单章拿不到（多为未购买）不算失败，记数后继续。
+            // One unavailable chapter (usually unpurchased) is counted and skipped.
+            ESP_LOGW(TAG, "chapter %u unavailable: %s", (unsigned)i + 1, wr_strerror(err));
+            LOCK();
+            ++s_shared.dl_failed;
+            UNLOCK();
+        }
+        LOCK();
+        s_shared.dl_fetched = (uint32_t)i + 1;
+        ++s_shared.version;
+        UNLOCK();
+        vTaskDelay(1);
+    }
+    LOCK();
+    s_shared.dl_fetch_done = true;
+    s_shared.dl_fetch_error = final;
+    ++s_shared.version;
+    UNLOCK();
+    uint32_t total = (uint32_t)book.chapter_count;
+    wr_book_free(&book);
+    LOCK();
+    s_shared.dl_busy = false;
+    ++s_shared.version;
+    uint32_t unavailable = s_shared.dl_failed;
+    UNLOCK();
+    if (final != WR_OK && final != WR_ERR_CANCEL) fail_state(final, "下载中断，请重试");
+    ESP_LOGI(TAG, "download %s finished: %s (%u of %u chapters unavailable)", book_id, wr_strerror(final),
+             (unsigned)unavailable, (unsigned)total);
+}
+
+static bool standby_radio_off(void) {
+    wifi_mode_t mode;
+    return esp_wifi_get_mode(&mode) == ESP_ERR_WIFI_NOT_INIT;
+}
+
+// 只在后台完成本项操作后断网；休眠确认后等待界面显式唤醒任务。
+// Disconnect only when the worker finishes its current job; stay parked until the UI resumes us.
+static void worker_park_if_requested(void) {
+    for (;;) {
+        LOCK();
+        const standby_state_t state = s_shared.standby;
+        UNLOCK();
+        if (state == STANDBY_RUNNING) return;
+        if (state != STANDBY_REQUESTED) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+
+        if (weread_net_is_up()) weread_net_down();
+        const bool radio_off = standby_radio_off();
+        LOCK();
+        if (s_shared.standby == STANDBY_REQUESTED) {
+            s_shared.standby = radio_off ? STANDBY_PARKED : STANDBY_FAILED;
+        }
+        UNLOCK();
+    }
+}
+
+// 顺序沿用原调度；休眠请求到达后，尚未开始的工作原样放回。
+// Keep the previous order, and leave untouched work queued when standby is requested.
+static uint32_t worker_run_requests(uint32_t requests, bool cancel) {
+    static const struct {
+        uint32_t bit;
+        void (*run)(void);
+    } jobs[] = {
+        {REQ_LOGOUT, do_logout},
+        {REQ_FLUSH, do_flush},
+        {REQ_SHELF, do_shelf},
+        {REQ_LOGIN, do_login},
+        {REQ_DOWNLOAD, do_download},
+        {REQ_CLOUD_TODAY, do_cloud_today},
+    };
+    uint32_t completed = 0;
+    for (size_t i = 0; i < sizeof(jobs) / sizeof(jobs[0]); ++i) {
+        const uint32_t bit = jobs[i].bit;
+        // 取消下载或登录时，上传与云端时长留给下轮。/ Defer reports and cloud time while cancelling a request.
+        if (!(requests & bit) || (cancel && (bit == REQ_FLUSH || bit == REQ_CLOUD_TODAY))) continue;
+        LOCK();
+        const bool running = s_shared.standby == STANDBY_RUNNING;
+        if (running) s_shared.active_job = bit;
+        UNLOCK();
+        if (!running) break;
+
+        jobs[i].run();
+        completed |= bit;
+        LOCK();
+        s_shared.active_job = 0;
+        UNLOCK();
+    }
+    return requests & ~completed;
+}
+
+static void worker_main(void* arg) {
+    (void)arg;
+    int64_t last_now = esp_timer_get_time() / 1000;
+    int64_t last_activity = last_now;
+    TickType_t last_ticks = xTaskGetTickCount();
+    bool have_last = false;
+    for (;;) {
+        worker_park_if_requested();
+        bool up = weread_net_is_up();
+        uint32_t requests;
+        bool hold, cancel;
+        LOCK();
+        requests = s_shared.requests;
+        s_shared.requests = 0;
+        hold = s_shared.hold_net;
+        cancel = s_shared.cancel_job;
+        UNLOCK();
+        // 等待新请求；联网或手头有活时定期醒来，检查空闲与浅睡。
+        // Wait for requests; wake periodically while online or busy to check idleness and light sleep.
+        ulTaskNotifyTake(pdTRUE, (up || requests || hold) ? pdMS_TO_TICKS(250) : portMAX_DELAY);
+
+        int64_t now = esp_timer_get_time() / 1000;
+        TickType_t ticks = xTaskGetTickCount();
+        up = weread_net_is_up();
+        if (up && have_last) {
+            // 计时器走了很久而系统节拍没走多少：设备浅睡过。立刻拆掉 Wi-Fi。
+            // The timer ran far ahead of the OS tick: the device light-slept. Tear Wi-Fi down at once.
+            int64_t timer_delta = now - last_now;
+            int64_t tick_delta = (int64_t)(ticks - last_ticks) * portTICK_PERIOD_MS;
+            if (timer_delta > tick_delta + WR_SLEEP_JUMP_MS) {
+                ESP_LOGW(TAG, "time jump %lld ms after sleep; network down", (long long)(timer_delta - tick_delta));
+                weread_net_down();
+                up = false;
+            }
+        }
+        last_now = now;
+        last_ticks = ticks;
+        have_last = true;
+
+        LOCK();
+        requests |= s_shared.requests;
+        s_shared.requests = 0;
+        cancel = cancel || s_shared.cancel_job;
+        UNLOCK();
+        *weread_net_cancel_flag() = cancel;
+        if (requests) last_activity = now;
+
+        const uint32_t deferred = worker_run_requests(requests, cancel);
+        if (requests) {
+            // 后台任务的栈在 PSRAM 上，溢出只能事后发现：余量不足 4 KB 时提前给出警告。
+            // The worker's stack is in PSRAM and an overflow is only found after the fact, so
+            // warn when less than 4 KB is left.
+            unsigned free_words = (unsigned)uxTaskGetStackHighWaterMark(NULL);
+            if (free_words < 1024) ESP_LOGW(TAG, "worker stack low: %u words free", free_words);
+        }
+        sync_session_flag();
+        LOCK();
+        s_shared.requests |= deferred;
+        s_shared.cancel_job = false;
+        bool more = s_shared.requests != 0;
+        hold = s_shared.hold_net;
+        UNLOCK();
+        *weread_net_cancel_flag() = false;
+
+        // 页面不留网络、也没有待办时，空闲 15 秒后切到 Wi-Fi 省电，但不断开：断开重连要一两秒，
+        // 而且停止 Wi-Fi 时偶发卡十秒（2026-11-27 真机）。
+        // With no page holding it and nothing queued, switch Wi-Fi to power save after 15 idle seconds but
+        // keep it associated: redialling costs a second or two and the stop once hung for ten (device, 2026-11-27).
+        if (weread_net_is_up() && !hold && !more && esp_timer_get_time() / 1000 - last_activity >= WR_NET_IDLE_MS) {
+            if (weread_net_idle()) ESP_LOGI(TAG, "network idle, power save");
+        }
+    }
+}
+
+/* ==================== 界面线程：启动与基础 / UI thread: startup ==================== */
+
+static void* psram_malloc(size_t size) {
+    void* p = heap_caps_malloc(size ? size : 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : malloc(size);
+}
+
+static void* psram_realloc(void* ptr, size_t size) {
+    void* p = heap_caps_realloc(ptr, size ? size : 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : realloc(ptr, size);
+}
+
+static void ensure_started(void) {
+    if (s_task) return;
+    // cJSON 的节点都很小，默认落在内部 RAM；一本书的目录有上万个节点，改到 PSRAM。
+    // cJSON nodes are tiny and would land in internal RAM; a book's TOC has tens of thousands, so use PSRAM.
+    cJSON_Hooks hooks = {.malloc_fn = psram_malloc, .free_fn = free};
+    cJSON_InitHooks(&hooks);
+    // 章节和解密暂存使用 PSRAM，内部内存留给 HTTPS。/ Use PSRAM for chapters and decryption scratch to leave internal memory for HTTPS.
+    wr_mem_set_hooks(psram_malloc, psram_realloc);
+    s_mutex = xSemaphoreCreateMutex();
+    s_chapters = xQueueCreate(8, sizeof(wr_chapter_item_t));
+    if (!s_mutex || !s_chapters) return;
+    wr_session_t session;
+    weread_net_session_load(&session);
+    wr_client_init(&s_client, weread_net_platform(), &session);
+    s_shared.has_session = wr_client_has_session(&s_client);
+    s_shared.state = WR_STATE_OFF;
+    // 栈放 PSRAM，不占内部 RAM；TLS 握手在调用者栈上，给足 32 KB。
+    // 固定在核 1：界面线程在核 0 且优先级更低，握手与解析会把刷屏挤到欠载（与原厂阅读器的预排版任务同样放核 1）。
+    // The stack lives in PSRAM to spare internal RAM; TLS handshakes run on it, so allow 32 KB.
+    // Pinned to core 1: the lower-priority UI thread owns core 0, and handshakes or parsing there
+    // starve the display (the stock reader pins its prep task the same way).
+    if (xTaskCreatePinnedToCoreWithCaps(worker_main, "weread", 32 * 1024, NULL, 3, &s_task, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        s_task = NULL;
+        return;
+    }
+}
+
+static void request(uint32_t bits) {
+    if (!s_task) return;
+    LOCK();
+    s_shared.requests |= bits;
+    UNLOCK();
+    wake();
+}
+
+/* ---- 待上传表 / Pending reports ---- */
+
+static bool ensure_store(void) {
+    read_pico_sd_info_t info = {0};
+    if (read_pico_sd_get_info(&info) == ESP_ERR_NOT_FINISHED || !info.mounted) return false;
+    if (s_store_generation != info.mount_generation) {
+        s_store_generation = info.mount_generation;
+        s_store_readable = wr_pending_load(&s_store, WR_PENDING_PATH) == WR_OK;
+    }
+    return true;
+}
+
+// 把后台送回的上传结果记到表里并落盘。
+// Fold the worker's upload results into the table and save.
+static void weread_reader_flush_now(void);
+
+static void apply_settle(int64_t followup_deadline_ms) {
+    wr_flush_receipts_t receipts;
+    bool fresh;
+    LOCK();
+    fresh = s_shared.settle_fresh;
+    s_shared.settle_fresh = false;
+    if (fresh) receipts = s_shared.receipts;
+    uint32_t done = s_shared.flush_done;
+    UNLOCK();
+    if (fresh && ensure_store() && s_store_generation == s_flush_generation) {
+        wr_pending_record_receipts(&s_store, receipts.confirmed, receipts.unconfirmed);
+        for (int i = 0; i < WR_PENDING_SLOTS; ++i) {
+            const wr_pending_t* claimed = &s_shared.pending.slots[i];
+            if (claimed->in_use && (claimed->inflight || receipts.position[i])) {
+                wr_pending_settle(&s_store, i, claimed, receipts.consumed[i], receipts.position[i]);
+            }
+        }
+        if (s_store.dirty) s_store_readable = wr_pending_save(&s_store) == WR_OK;
+        if (s_store_readable && (receipts.confirmed || receipts.unconfirmed)) {
+            ESP_LOGI(TAG, "saved sync totals: %" PRIu64 " seconds confirmed, %" PRIu64 " seconds unconfirmed",
+                     s_store.confirmed_seconds, s_store.unconfirmed_seconds);
+        }
+    }
+    LOCK();
+    s_flush_in_progress = s_shared.flush_seq != done;
+    UNLOCK();
+    if (!s_flush_in_progress && s_flush_again && esp_timer_get_time() / 1000 < followup_deadline_ms) {
+        s_flush_again = false;
+        weread_reader_flush_now();
+    }
+}
+
+// 表里是否还有没传完的进度或时长。/ Whether the table still holds unreported progress or time.
+static bool pending_work(void) {
+    if (!ensure_store()) return false;
+    for (int i = 0; i < WR_PENDING_SLOTS; ++i) {
+        const wr_pending_t* slot = &s_store.slots[i];
+        if (slot->in_use && (slot->seconds || slot->inflight || slot->position_dirty)) return true;
+    }
+    return false;
+}
+
+// 发起一轮上传：先把待传秒数领取到在途并落盘，再通知后台。
+// Start an upload round: claim the pending seconds into in-flight and save, then notify the worker.
+static void weread_reader_flush_now(void) {
+    if (!s_task || !pending_work()) return;
+    LOCK();
+    const bool standing_by = s_shared.standby != STANDBY_RUNNING;
+    UNLOCK();
+    if (s_flush_in_progress || standing_by) {
+        s_flush_again = true;
+        return;
+    }
+    // 领取后立刻落盘：重启后在途秒数不再重传。
+    // Save right after claiming: in-flight seconds are not re-sent after a restart.
+    if (wr_pending_claim(&s_store) != WR_OK) return;
+    s_store_readable = true;
+    s_flush_generation = s_store_generation;
+    LOCK();
+    s_shared.pending = s_store;
+    ++s_shared.flush_seq;
+    UNLOCK();
+    s_flush_in_progress = true;
+    request(REQ_FLUSH);
+}
+
+// 记录时间的单调戳：系统时间已同步用 Unix 秒，否则用开机以来的秒数。
+// A monotonic stamp: Unix seconds once the clock is synced, else seconds since boot.
+static uint32_t stamp_s(void) {
+    time_t now = time(NULL);
+    return now >= 1600000000 ? (uint32_t)now : (uint32_t)(esp_timer_get_time() / 1000000);
+}
+
+// 把内存里的阅读时长与位置写进待上传表并落盘。
+// Write the in-memory reading time and position into the pending table and save.
+static void persist_reader(bool position_changed) {
+    if (!s_reader.position_valid) return;
+    if (!ensure_store()) return;
+    s_store_readable = wr_pending_update(&s_store, &s_reader.position, s_reader.index.info.book_id,
+                                         s_reader.index.info.title, s_reader.index.info.psvts,
+                                         s_reader.unsaved_seconds, position_changed, stamp_s()) == WR_OK;
+    s_reader.unsaved_seconds = 0;
+    if (position_changed) s_reader.position_dirty = false;
+    s_reader.last_persist_ms = esp_timer_get_time() / 1000;
+}
+
+bool weread_reader_open(const char* txt_path, uint32_t txt_size) {
+    weread_reader_close();
+    if (!txt_path || !txt_path[0]) return false;
+    char index_path[WR_PATH_MAX];
+    wr_index_path(WR_CARD_DIR, txt_path, index_path, sizeof(index_path));
+    wr_index_t index;
+    if (!wr_index_load_for_book(index_path, txt_path, txt_size, &index)) return false;
+    ensure_started();
+    if (!s_task) {
+        wr_index_free(&index);
+        return false;
+    }
+    s_reader.active = true;
+    s_reader.index = index;
+    s_reader.position_valid = false;
+    s_reader.position_dirty = false;
+    s_reader.unsaved_seconds = 0;
+    s_reader.accumulate_ms = 0;
+    int64_t now = esp_timer_get_time() / 1000;
+    s_reader.last_tick_ms = now;
+    s_reader.last_persist_ms = now;
+    s_reader.last_flush_ms = now;
+    weread_reader_flush_now();
+    return true;
+}
+
+void weread_reader_tick(int64_t now_ms, bool reading) {
+    if (!s_task) return;
+    apply_settle(INT64_MAX);
+    if (!s_reader.active) return;
+    // 只把连续的短间隔计入阅读；卡顿或休眠造成的长间隔不算。
+    // Only continuous short intervals count as reading; long gaps from stalls or sleep do not.
+    int64_t delta = now_ms - s_reader.last_tick_ms;
+    s_reader.last_tick_ms = now_ms;
+    if (reading && delta > 0 && delta < WR_TICK_CLAMP_MS) {
+        s_reader.accumulate_ms += (uint32_t)delta;
+        if (s_reader.accumulate_ms >= 1000) {
+            s_reader.unsaved_seconds += s_reader.accumulate_ms / 1000;
+            s_reader.accumulate_ms %= 1000;
+        }
+    } else {
+        s_reader.accumulate_ms = 0;
+    }
+    if ((s_reader.unsaved_seconds || s_reader.position_dirty) && now_ms - s_reader.last_persist_ms >= WR_PERSIST_MS)
+        persist_reader(s_reader.position_dirty);
+    if (now_ms - s_reader.last_flush_ms >= WR_READ_FLUSH_MS) {
+        s_reader.last_flush_ms = now_ms;
+        if (s_reader.unsaved_seconds || s_reader.position_dirty) persist_reader(s_reader.position_dirty);
+        weread_reader_flush_now();
+    }
+}
+
+void weread_reader_position(uint32_t chapter_offset, uint32_t byte_off) {
+    if (!s_reader.active || !s_reader.index.count) return;
+    // 只记在内存里：每翻一页都写卡太频繁，由每轮的 15 秒落盘或退出时写出。
+    // Kept in memory only: writing the card on every page turn is too frequent; the 15-second save
+    // in the tick, or leaving the reader, writes it.
+    const uint64_t file_offset = (uint64_t)chapter_offset + byte_off;
+    wr_position_t position;
+    FILE* txt = fopen(s_reader.index.txt_path, "rb");
+    bool ok = wr_index_position(&s_reader.index, file_offset, txt, &position);
+    if (txt) fclose(txt);
+    if (!ok) return;
+    bool changed = !s_reader.position_valid || position.chapter_uid != s_reader.position.chapter_uid ||
+                   position.chapter_offset != s_reader.position.chapter_offset ||
+                   position.progress != s_reader.position.progress ||
+                   strcmp(position.summary, s_reader.position.summary) != 0;
+    s_reader.position = position;
+    s_reader.position_valid = true;
+    if (changed) s_reader.position_dirty = true;
+}
+
+void weread_reader_close(void) {
+    if (s_reader.active) {
+        if (s_reader.unsaved_seconds || s_reader.position_dirty) persist_reader(s_reader.position_dirty);
+        s_reader.active = false;
+        wr_index_free(&s_reader.index);
+    }
+    if (!s_task) return;
+    weread_reader_flush_now();
+}
+
+// 锁屏或关机前由主循环调用：把在途上传等完，最多 ms 毫秒。等不完的那部分在途秒数不再重传。
+// Called by the main loop before locking or powering down: wait for the in-flight upload for at most
+// ms. Whatever is still in flight after that is not reported again.
+void weread_wait_upload(uint32_t ms) {
+    if (!s_task) return;
+    int64_t deadline = esp_timer_get_time() / 1000 + ms;
+    for (;;) {
+        apply_settle(deadline);
+        if (!s_flush_in_progress || esp_timer_get_time() / 1000 >= deadline) break;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+void weread_resume_standby(void) {
+    if (!s_task) return;
+    if (s_reader.active) s_reader.last_tick_ms = esp_timer_get_time() / 1000;
+    LOCK();
+    s_shared.standby = STANDBY_RUNNING;
+    UNLOCK();
+    wake();
+    apply_settle(INT64_MAX);
+}
+
+bool weread_prepare_standby(void) {
+    if (!s_task) return standby_radio_off();
+
+    // 休眠前保存待传秒数，醒后再上传。/ Save pending seconds before standby and resume uploads after wake.
+    LOCK();
+    s_shared.standby = STANDBY_REQUESTED;
+    UNLOCK();
+    if (s_reader.active) {
+        if (s_reader.unsaved_seconds || s_reader.position_dirty) persist_reader(s_reader.position_dirty);
+        weread_reader_flush_now();
+    }
+    wake();
+
+    const int64_t start = esp_timer_get_time() / 1000;
+    bool interrupted_login = false;
+    for (;;) {
+        const int64_t elapsed = esp_timer_get_time() / 1000 - start;
+        LOCK();
+        const standby_state_t state = s_shared.standby;
+        // 二维码轮询可能持续数分钟；只中断这一类工作，并在唤醒时重新生成二维码。
+        // QR polling may last minutes. Interrupt only that job and obtain a fresh code on wake.
+        if (!interrupted_login && state == STANDBY_REQUESTED && s_shared.active_job == REQ_LOGIN &&
+            elapsed >= WR_STANDBY_LOGIN_GRACE_MS && elapsed < WR_STANDBY_WAIT_MS) {
+            s_shared.requests |= REQ_LOGIN;
+            *weread_net_cancel_flag() = true;
+            interrupted_login = true;
+        }
+        UNLOCK();
+        if (state == STANDBY_PARKED) {
+            apply_settle(start);
+            return true;
+        }
+        if (state == STANDBY_FAILED || elapsed >= WR_STANDBY_WAIT_MS) break;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    ESP_LOGW(TAG, "standby postponed: worker is busy");
+    weread_resume_standby();
+    return false;
+}
+
+bool weread_reader_active(void) {
+    return s_reader.active;
+}
+
+bool weread_sync_stats(weread_sync_stats_t* out) {
+    if (!out) return false;
+    *out = (weread_sync_stats_t){0};
+    if (s_task) apply_settle(INT64_MAX);
+    if (!ensure_store() || !s_store_readable) return false;
+
+    out->confirmed_seconds = s_store.confirmed_seconds;
+    out->unconfirmed_seconds = s_store.unconfirmed_seconds;
+    out->uploading = s_flush_in_progress && s_store_generation == s_flush_generation;
+    for (int i = 0; i < WR_PENDING_SLOTS; ++i) {
+        const wr_pending_t* slot = wr_pending_at(&s_store, i);
+        if (!slot) continue;
+        out->pending_seconds += (uint64_t)slot->seconds + slot->inflight;
+        out->pending_position |= slot->position_dirty;
+    }
+    if (s_reader.active && s_reader.position_valid) {
+        out->pending_seconds += s_reader.unsaved_seconds;
+        out->pending_position |= s_reader.position_dirty;
+    }
+    return true;
+}
+
+void weread_cloud_today_refresh(void) {
+    static bool attempted_start;
+    if (!attempted_start) {
+        attempted_start = true;
+        ensure_started();
+    }
+    if (!s_task) return;
+    const int64_t now = esp_timer_get_time() / 1000;
+    const uint32_t today = cloud_day_now();
+    LOCK();
+    const bool due = now >= s_shared.cloud_next_ms || (today && today != s_shared.cloud_day);
+    const bool requested = due && queue_cloud_today();
+    UNLOCK();
+    if (requested) wake();
+}
+
+weread_cloud_today_state_t weread_cloud_today(uint64_t* seconds) {
+    if (seconds) *seconds = 0;
+    if (!s_task) return WR_CLOUD_TODAY_UNAVAILABLE;
+    const uint32_t today = cloud_day_now();
+    LOCK();
+    weread_cloud_today_state_t state = WR_CLOUD_TODAY_IDLE;
+    if (!s_shared.has_session) {
+        state = WR_CLOUD_TODAY_LOGIN;
+    } else if (today == s_shared.cloud_day && s_shared.cloud_state == WR_CLOUD_TODAY_READY) {
+        state = WR_CLOUD_TODAY_READY;
+        if (seconds) *seconds = s_shared.cloud_seconds;
+    } else if (s_shared.cloud_busy) {
+        state = WR_CLOUD_TODAY_LOADING;
+    } else if (today == s_shared.cloud_day) {
+        state = s_shared.cloud_state;
+    }
+    UNLOCK();
+    return state;
+}
+
+/* ==================== 界面线程：状态与登录 / UI thread: state and login ==================== */
+
+weread_state_t weread_state(void) {
+    LOCK();
+    weread_state_t state = s_shared.state;
+    UNLOCK();
+    return state;
+}
+
+void weread_status_text(char* out, size_t cap) {
+    LOCK();
+    snprintf(out, cap, "%s", s_shared.status);
+    UNLOCK();
+}
+
+bool weread_has_session(void) {
+    if (!s_task) return false;
+    LOCK();
+    bool has = s_shared.has_session;
+    UNLOCK();
+    return has;
+}
+
+bool weread_login_start(void) {
+    ensure_started();
+    if (!s_task) return false;
+    LOCK();
+    bool busy = (s_shared.requests & REQ_LOGIN) != 0 || s_shared.login_url[0] != '\0';
+    if (!busy) s_shared.requests |= REQ_LOGIN;
+    UNLOCK();
+    if (busy) return false;
+    wake();
+    return true;
+}
+
+void weread_login_cancel(void) {
+    LOCK();
+    s_shared.cancel_job = true;
+    s_shared.requests &= ~(uint32_t)REQ_LOGIN;
+    UNLOCK();
+    *weread_net_cancel_flag() = true;
+    wake();
+}
+
+bool weread_login_qr(char* url, size_t cap) {
+    LOCK();
+    bool waiting = s_shared.login_url[0] != '\0';
+    if (waiting) snprintf(url, cap, "%s", s_shared.login_url);
+    else url[0] = '\0';
+    UNLOCK();
+    return waiting;
+}
+
+int weread_login_seconds_left(void) {
+    LOCK();
+    int left = (int)((s_shared.login_deadline_ms - esp_timer_get_time() / 1000) / 1000);
+    UNLOCK();
+    return left < 0 ? 0 : left;
+}
+
+void weread_logout(void) {
+    if (!s_task) return;
+    request(REQ_LOGOUT);
+}
+
+/* ==================== 界面线程：书架与下载 / UI thread: shelf and download ==================== */
+
+const wr_shelf_book_t* weread_shelf(size_t* count) {
+    *count = s_shelf_count;
+    return s_shelf;
+}
+
+void weread_shelf_refresh(void) {
+    if (s_task) request(REQ_SHELF);
+}
+
+void weread_cached_rescan(void) {
+    s_cached_count = 0;
+    if (!s_cached) {
+        s_cached = (wr_cached_book_t*)heap_caps_calloc(WR_CACHED_MAX, sizeof(*s_cached), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_cached) s_cached = (wr_cached_book_t*)calloc(WR_CACHED_MAX, sizeof(*s_cached));
+    }
+    if (!s_cached) return;
+    DIR* dir = opendir(WR_CARD_DIR);
+    if (!dir) return;
+    struct dirent* entry;
+    while (s_cached_count < WR_CACHED_MAX && (entry = readdir(dir)) != NULL) {
+        const char* dot = strrchr(entry->d_name, '.');
+        if (!dot || strcmp(dot, ".idx") != 0) continue;
+        char path[WR_PATH_MAX];
+        int n = snprintf(path, sizeof(path), "%s/%s", WR_CARD_DIR, entry->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(path)) continue;
+        // 只读索引头部，不必载入整张章节表。
+        // Read only the index header; the chapter table is not needed.
+        char* id = s_cached[s_cached_count].book_id;
+        char* file = s_cached[s_cached_count].path;
+        wr_book_info_t info;
+        uint32_t txt_size;
+        if (!wr_index_peek(path, &info, file, WR_PATH_MAX, &txt_size) || !info.book_id[0] || !file[0]) continue;
+        snprintf(id, WR_BOOK_ID_MAX, "%s", info.book_id);
+        struct stat st;
+        // 书文件已不在（被书架删除）时索引一并清掉。
+        // When the book file is gone (deleted on the shelf), drop the index too.
+        if (stat(file, &st) != 0 || !S_ISREG(st.st_mode)) remove(path);
+        else if (st.st_size >= 0 && (uint64_t)st.st_size == txt_size) ++s_cached_count;
+    }
+    closedir(dir);
+}
+
+bool weread_cached_path(const char* book_id, char* out, size_t cap) {
+    if (!book_id) return false;
+    for (size_t i = 0; i < s_cached_count; ++i) {
+        if (strcmp(s_cached[i].book_id, book_id) == 0) {
+            snprintf(out, cap, "%s", s_cached[i].path);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void take_shelf_handoff(void) {
+    wr_shelf_book_t* books = NULL;
+    char* body = NULL;
+    size_t count = 0;
+    LOCK();
+    if (s_shared.shelf_fresh) {
+        books = s_shared.shelf;
+        body = s_shared.shelf_body;
+        count = s_shared.shelf_count;
+        s_shared.shelf = NULL;
+        s_shared.shelf_body = NULL;
+        s_shared.shelf_fresh = false;
+    }
+    UNLOCK();
+    if (books) {
+        free(s_shelf);
+        s_shelf = books;
+        s_shelf_count = count;
+    }
+    if (body) {
+        FILE* f = fopen(WR_SHELF_CACHE, "wb");
+        if (f) {
+            fwrite(body, 1, strlen(body), f);
+            fclose(f);
+        }
+        free(body);
+    }
+}
+
+bool weread_download_start(const wr_shelf_book_t* book) {
+    if (!s_task || !book || s_dl.state == WR_JOB_RUNNING) return false;
+    LOCK();
+    bool ready = s_shared.has_session && (s_shared.requests & REQ_DOWNLOAD) == 0 && !s_shared.dl_fetch_done &&
+                 !s_shared.dl_busy;
+    if (ready) {
+        // 上一批若还没收尾（已取完但界面线程没来得及写完），不允许开新的一批。
+        ready = !s_writer_open && s_dl.state != WR_JOB_RUNNING;
+    }
+    if (ready) {
+        snprintf(s_shared.dl_book_id, sizeof(s_shared.dl_book_id), "%s", book->book_id);
+        s_shared.dl_started = false;
+        s_shared.dl_fetch_done = false;
+        s_shared.dl_total = s_shared.dl_fetched = s_shared.dl_failed = 0;
+        s_shared.requests |= REQ_DOWNLOAD;
+    }
+    UNLOCK();
+    if (!ready) return false;
+    memset(&s_dl, 0, sizeof(s_dl));
+    s_dl.state = WR_JOB_RUNNING;
+    snprintf(s_dl.book_id, sizeof(s_dl.book_id), "%s", book->book_id);
+    wr_copy_text(s_dl.book_title, sizeof(s_dl.book_title), book->title);
+    ++s_dl_generation;
+    LOCK();
+    s_shared.dl_generation = s_dl_generation;
+    UNLOCK();
+    wake();
+    return true;
+}
+
+void weread_download_cancel(void) {
+    if (!s_task || s_dl.state != WR_JOB_RUNNING) return;
+    LOCK();
+    s_shared.cancel_job = true;
+    UNLOCK();
+    *weread_net_cancel_flag() = true;
+    wake();
+}
+
+bool weread_download_info(wr_download_t* out) {
+    if (s_dl.state == WR_JOB_NONE) return false;
+    *out = s_dl;
+    return true;
+}
+
+void weread_download_clear(void) {
+    if (s_dl.state != WR_JOB_RUNNING) memset(&s_dl, 0, sizeof(s_dl));
+}
+
+static bool download_tick(void) {
+    bool changed = false;
+    bool started, done;
+    wr_book_info_t info;
+    wr_err_t fetch_error;
+    if (s_dl.state != WR_JOB_RUNNING) return false;
+    LOCK();
+    started = s_shared.dl_started;
+    done = s_shared.dl_fetch_done || s_dl_abandon;
+    info = s_shared.dl_info;
+    fetch_error = s_shared.dl_fetch_error;
+    s_dl.total = s_shared.dl_total;
+    s_dl.fetched = s_shared.dl_fetched;
+    s_dl.failed = s_shared.dl_failed;
+    UNLOCK();
+
+    if (started && !s_writer_open) {
+        mkdir(WR_CARD_DIR, 0775);
+        mkdir(WR_BOOKS_DIR, 0775);
+        if (wr_book_writer_begin(&s_writer, WR_BOOKS_DIR, WR_CARD_DIR, &info) == WR_OK) s_writer_open = true;
+        else {
+            ESP_LOGW(TAG, "download: cannot start writing \"%s\" (%s)", info.title, strerror(errno));
+            s_dl.error = WR_ERR_IO;
+            s_dl_abandon = true;
+            weread_download_cancel();
+        }
+    }
+    // 每轮最多落盘一章，章节都不大，不拖慢界面响应。
+    // Write at most one chapter per loop; chapters are small, so the UI stays responsive.
+    wr_chapter_item_t item;
+    if (xQueueReceive(s_chapters, &item, 0) == pdTRUE) {
+        changed = true;
+        // 上一批迟到或本批已放弃：直接丢弃。
+        // Late from the previous batch, or this batch is abandoned: drop it.
+        if (item.generation != s_dl_generation || s_dl_abandon || !s_writer_open || s_dl.error != WR_OK) {
+            if (s_writer_open && s_dl.error == WR_OK && item.generation == s_dl_generation) {
+                s_dl.error = WR_ERR_IO;
+            }
+        } else {
+            wr_err_t written = wr_book_writer_chapter(&s_writer, &item.entry, item.text, item.len);
+            if (written == WR_OK) {
+                ++s_dl.written;
+            } else {
+                ESP_LOGW(TAG, "download: writing chapter %u failed (%s)", (unsigned)item.entry.idx + 1, wr_strerror(written));
+                s_dl.error = WR_ERR_IO;
+                weread_download_cancel();
+            }
+        }
+        free(item.text);
+    }
+    // 后台取完了（或本批已放弃）且队列里没有待写的章节，才把文件收尾。
+    // Finish the file once the worker is done (or this batch is abandoned) and nothing is left to write.
+    if (s_dl.state == WR_JOB_RUNNING && (s_dl_abandon || done) && uxQueueMessagesWaiting(s_chapters) == 0) {
+        bool complete = s_writer_open && s_dl.written > 0 && s_dl.error == WR_OK;
+        wr_err_t err = WR_OK;
+        if (s_writer_open) {
+            err = wr_book_writer_finish(&s_writer, complete);
+            // 成功后章节表还留着，路径要从那里取，取完再释放。
+            // On success the chapter table is still there; read the path from it, then free it.
+            if (err == WR_OK) snprintf(s_dl.txt_path, sizeof(s_dl.txt_path), "%s", s_writer.index.txt_path);
+            s_writer_open = false;
+            wr_index_free(&s_writer.index);
+        } else if (s_dl.error == WR_OK) {
+            err = WR_ERR_IO;
+        }
+        if (err == WR_OK && complete) {
+            s_dl.error = fetch_error;
+            s_dl.state = WR_JOB_DONE;
+            ESP_LOGI(TAG, "download saved: %s (%u chapters, %u unavailable)", s_dl.txt_path, (unsigned)s_dl.written,
+                     (unsigned)s_dl.failed);
+            weread_cached_rescan();
+        } else {
+            s_dl.state = WR_JOB_FAILED;
+            if (s_dl.error == WR_OK) {
+                // 章节都取不到多半是未购买或受限，不是存储问题。
+                // When no chapter can be fetched it is usually unpurchased or restricted content, not storage.
+                s_dl.error = fetch_error != WR_OK ? fetch_error
+                              : s_dl.written == 0 && s_dl.failed > 0 ? WR_ERR_UNAVAIL
+                                                                     : WR_ERR_IO;
+            }
+            ESP_LOGW(TAG, "download failed: %s (%u written, %u unavailable, %s)", wr_strerror(s_dl.error),
+                     (unsigned)s_dl.written, (unsigned)s_dl.failed, wr_strerror(err));
+        }
+        // 本批收尾完毕，允许开始下一批。
+        // This batch is closed, so the next one may start.
+        LOCK();
+        s_shared.dl_fetch_done = false;
+        UNLOCK();
+        s_dl_abandon = false;
+        changed = true;
+    }
+    return changed;
+}
+
+// 离页时停掉下载：最多等后台 2 秒，然后把已取回的章节写完收尾。
+// Stop a download when leaving: wait up to 2 seconds for the worker, then write what was fetched.
+static void download_stop(void) {
+    if (s_dl.state != WR_JOB_RUNNING) return;
+    s_dl_abandon = true;
+    weread_download_cancel();
+    int64_t started = esp_timer_get_time() / 1000;
+    for (;;) {
+        LOCK();
+        bool done = s_shared.dl_fetch_done;
+        UNLOCK();
+        if (done || esp_timer_get_time() / 1000 - started >= 2000) break;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    // 后台若还卡在请求里，迟到的章节会因放弃标记被丢弃；它没停完之前不能开新的下载。
+    // If the worker is still inside a request, late chapters are dropped by the abandon flag,
+    // and no new download starts until it has stopped.
+    wr_chapter_item_t item;
+    while (xQueueReceive(s_chapters, &item, 0) == pdTRUE) free(item.text);
+    download_tick();
+}
+
+/* ==================== 界面线程：页面生命周期 / UI thread: page lifecycle ==================== */
+
+void weread_page_enter(void) {
+    ensure_started();
+    mkdir(WR_CARD_DIR, 0775);
+    ensure_store();
+    weread_cached_rescan();
+    LOCK();
+    s_shared.hold_net = true;
+    bool has_session = s_shared.has_session;
+    UNLOCK();
+    if (!s_shelf && !s_shelf_count) {
+        // 先用卡上的缓存顶上，联网后再换新表。
+        // Show the card cache first; the network replaces it later.
+        FILE* f = fopen(WR_SHELF_CACHE, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long size = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            char* body = size > 0 && size < 4 * 1024 * 1024 ? (char*)malloc((size_t)size + 1) : NULL;
+            if (body) {
+                size_t got = fread(body, 1, (size_t)size, f);
+                body[got] = '\0';
+                wr_shelf_book_t* books = NULL;
+                size_t count = 0;
+                if (wr_parse_shelf(body, got, &books, &count)) {
+                    s_shelf = books;
+                    s_shelf_count = count;
+                } else {
+                    free(books);
+                }
+                free(body);
+            }
+            fclose(f);
+        }
+    }
+    if (!s_task) {
+        set_state(WR_STATE_ERROR, "后台任务无法启动，请重启设备");
+    } else if (!has_session) {
+        char ssid[33], password[65];
+        if (read_pico_transfer_load_wifi(ssid, password) != ESP_OK) set_state(WR_STATE_NO_WIFI, "未保存 WiFi，请先在「传书」页配网");
+        else set_state(WR_STATE_LOGIN, "未登录，请扫码登录");
+        memset(password, 0, sizeof(password));
+    } else {
+        weread_reader_flush_now();
+        request(REQ_SHELF);
+    }
+}
+
+void weread_page_exit(void) {
+    if (s_dl.state == WR_JOB_RUNNING) download_stop();
+    LOCK();
+    s_shared.hold_net = false;
+    UNLOCK();
+    wake();
+}
+
+void weread_page_media_lost(void) {
+    if (s_dl.state == WR_JOB_RUNNING) {
+        ESP_LOGW(TAG, "download aborted: card lost");
+        weread_download_cancel();
+        // 卡已失效：释放还没写出的章节，由后台停手。
+        // The card is gone: drop unwritten chapters and let the worker stop.
+        wr_chapter_item_t item;
+        while (xQueueReceive(s_chapters, &item, 0) == pdTRUE) free(item.text);
+        if (s_writer_open) wr_book_writer_abort(&s_writer);
+        s_writer_open = false;
+        s_dl.state = WR_JOB_FAILED;
+        s_dl.error = WR_ERR_IO;
+    }
+    free(s_shelf);
+    s_shelf = NULL;
+    s_shelf_count = 0;
+    s_cached_count = 0;
+    s_store_generation = 0;
+}
+
+bool weread_page_tick(void) {
+    if (!s_task) return false;
+    apply_settle(INT64_MAX);
+    take_shelf_handoff();
+    bool changed = download_tick();
+    LOCK();
+    bool state_changed = s_shared.version != s_seen_version;
+    s_seen_version = s_shared.version;
+    UNLOCK();
+    return changed || state_changed;
+}
