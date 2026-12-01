@@ -15,6 +15,8 @@ jobs:
   assemble:
     if: github.event_name != 'release' || !github.event.release.prerelease
     runs-on: ubuntu-latest
+    outputs:
+      device_version: ${{ steps.device.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Get the current public release and pinned web flasher
@@ -29,6 +31,24 @@ jobs:
           curl --fail --location --retry 3 --output inputs/esptool.tgz https://registry.npmjs.org/esptool-js/-/esptool-js-0.7.1.tgz
           python3 tools/build_installer_site.py --tag "$tag" --firmware inputs/Glint-reader.zip --esptool inputs/esptool.tgz --output _site
           node tools/test_installer_flash.mjs _site
+          python3 tools/test_update_mirror.py
+      - id: device
+        name: Select the verified device update
+        run: |
+          if test -f _site/update.json; then
+            version=$(jq -er .version _site/update.json)
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            mkdir -p "device-update/firmware/$version"
+            cp _site/update.json device-update/
+            cp "_site/firmware/$version/Read_Pico.bin" "device-update/firmware/$version/"
+            cp tools/publish_update_mirror.py device-update/
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.device.outputs.version != ''
+        with:
+          name: device-update
+          path: device-update/
+          retention-days: 1
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
@@ -45,3 +65,35 @@ jobs:
       - name: Publish site
         id: deployment
         uses: actions/deploy-pages@v4
+  mirror:
+    needs: assemble
+    if: needs.assemble.outputs.device_version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish the verified image and refresh the CDN manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.assemble.outputs.device_version }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name device-update --dir device-update
+          git clone --quiet --depth=1 --filter=blob:none --sparse --branch updates "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" mirror
+          git -C mirror sparse-checkout set --no-cone '/update.json' '/stable/update.json' "/firmware/$VERSION/"
+          python3 device-update/publish_update_mirror.py device-update mirror
+          git -C mirror config user.name 'github-actions[bot]'
+          git -C mirror config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C mirror add --all
+          if ! git -C mirror diff --cached --quiet; then
+            git -C mirror commit -m "Publish device update $VERSION"
+            git -C mirror -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/updates
+          fi
+          for path in update.json stable/update.json; do
+            if test -f "mirror/$path"; then
+              curl --fail --silent --show-error --connect-timeout 8 --max-time 20 --retry 2 \
+                "https://purge.jsdelivr.net/gh/$GITHUB_REPOSITORY@updates/$path" ||
+                echo "::warning::Could not refresh CDN cache for $path"
+            fi
+          done

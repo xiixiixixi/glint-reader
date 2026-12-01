@@ -54,7 +54,17 @@ static int psa_hash_finish(psa_hash_operation_t* c, uint8_t* out, size_t cap, si
 }
 static void psa_hash_abort(psa_hash_operation_t* c) { EVP_MD_CTX_free(*c); *c=NULL; }
 
-static char manifest[512];
+static char manifest[512], mirror_body[512];
+static const char* const allowed[] = {
+    "https://gcore.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/",
+    "https://testingcf.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/",
+    "https://xiixiixixi.github.io/glint-reader/",
+    "https://raw.githubusercontent.com/xiixiixixi/glint-reader/updates/",
+    "https://fastly.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/",
+};
+static int stale_mirror = -1, blocked_manifest = -1, corrupt_mirror = -1;
+static unsigned image_reads[5];
+static bool ignore_range;
 static uint8_t image[9512], received[sizeof(image)];
 static const char *served_version, *served_project;
 static unsigned written, arms, aborts, ends, range_requests, checks, accepts, rolls;
@@ -77,39 +87,48 @@ struct response {
     esp_http_client_config_t config;
     size_t length, offset, cursor;
     bool is_image, complete;
+    unsigned mirror;
+    const char* body;
 };
 static esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t* cfg) {
     assert(cfg->crt_bundle_attach && cfg->disable_auto_redirect);
     struct response* h=calloc(1,sizeof(*h)); h->config=*cfg;
-    h->is_image=strcmp(cfg->url,"https://xiixiixixi.github.io/glint-reader/update.json")!=0;
-    if (h->is_image) assert(strncmp(cfg->url,"https://xiixiixixi.github.io/glint-reader/firmware/v",52)==0);
-    else checks++;
-    h->length=h->is_image?sizeof(image):strlen(manifest);
+    const char* path=NULL;
+    for (unsigned i=0; i<sizeof(allowed)/sizeof(allowed[0]); ++i) {
+        size_t n=strlen(allowed[i]);
+        if (!strncmp(cfg->url,allowed[i],n)) { h->mirror=i; path=cfg->url+n; break; }
+    }
+    assert(path);
+    h->is_image=!strncmp(path,"firmware/v",10);
+    if (h->is_image) { assert(strstr(path,"/Read_Pico.bin")); ++image_reads[h->mirror]; }
+    else { assert(!strcmp(path,h->mirror==2?"update.json":"stable/update.json")); ++checks; }
+    h->body=(int)h->mirror==stale_mirror?mirror_body:manifest;
+    h->length=h->is_image?sizeof(image):strlen(h->body);
     return h;
 }
 static void esp_http_client_set_header(struct response* h,const char* key,const char* value) {
-    if (!strcmp(key,"Range")) { unsigned n; assert(sscanf(value,"bytes=%u-",&n)==1); h->offset=n; h->cursor=n; range_requests++; }
+    if (!strcmp(key,"Range")) { unsigned n; assert(sscanf(value,"bytes=%u-",&n)==1); h->offset=n; h->cursor=ignore_range?0:n; range_requests++; }
 }
 static void esp_http_client_set_timeout_ms(struct response* h,int ms){(void)h;(void)ms;}
-static int esp_http_client_get_status_code(struct response* h){return h->offset ? 206 : 200;}
-static int esp_http_client_open(struct response* h,int n){(void)h; (void)n;return ESP_OK;}
+static int esp_http_client_get_status_code(struct response* h){return h->offset && !ignore_range ? 206 : 200;}
+static int esp_http_client_open(struct response* h,int n){(void)n;return !h->is_image && (int)h->mirror==blocked_manifest ? ESP_FAIL : ESP_OK;}
 static int64_t esp_http_client_fetch_headers(struct response* h) {
     esp_http_client_event_t e={.user_data=h->config.user_data,.client=h,.event_id=HTTP_EVENT_ON_STATUS_CODE};
     h->config.event_handler(&e);
-    if (h->offset) {
+    if (h->offset && !ignore_range) {
         char r[80]; snprintf(r,sizeof(r),"bytes %zu-%zu/%zu", h->offset + invalid_range,h->length-1,h->length);
         e.event_id=HTTP_EVENT_ON_HEADER;e.header_key="Content-Range";e.header_value=r;h->config.event_handler(&e);
     }
-    return h->length-h->offset;
+    return h->length-h->cursor;
 }
 static int esp_http_client_read(struct response* h,void* buf,int cap) {
     if (h->is_image && h->cursor && (truncate || drop_once)) {drop_once=false; return -1;}
     size_t avail=h->length-h->cursor;
     size_t got=avail < (unsigned)cap?avail:(unsigned)cap;
     if (got>1000) got=1000;
-    const uint8_t* src=h->is_image?image:(const uint8_t*)manifest;
+    const uint8_t* src=h->is_image?image:(const uint8_t*)h->body;
     memcpy(buf,src+h->cursor,got);
-    if (bad_image && h->is_image && h->cursor==0 && got) ((uint8_t*)buf)[0]^=1;
+    if ((bad_image || (int)h->mirror==corrupt_mirror) && h->is_image && h->cursor==0 && got) ((uint8_t*)buf)[0]^=1;
     h->cursor+=got;h->complete=h->cursor==h->length;
     if (interrupt && h->is_image && h->cursor>2000) system_update_cancel();
     return (int)got;
@@ -211,7 +230,7 @@ int main(void) {
     make_manifest("wrong",served_version,sizeof(image),hex);assert(!update_manifest_parse(manifest,strlen(manifest),&parsed));
     make_manifest(board,served_version,4194305,hex);assert(!update_manifest_parse(manifest,strlen(manifest),&parsed));
     make_manifest(board,served_version,sizeof(image),"zz");assert(!update_manifest_parse(manifest,strlen(manifest),&parsed));
-    make_manifest(board,"v0.2.1",sizeof(image),hex);system_update_check();assert(system_update_status().state==UPDATE_CURRENT && !system_update_available(NULL));
+    make_manifest(board,"v0.2.2",sizeof(image),hex);system_update_check();assert(system_update_status().state==UPDATE_CURRENT && !system_update_available(NULL));
     make_manifest(board,served_version,sizeof(image),hex);strcat(manifest,"!");assert(!update_manifest_parse(manifest,strlen(manifest),&parsed));
     make_manifest(board,served_version,sizeof(image),hex);system_update_check();assert(system_update_available(NULL) && !arms);
     s_loaded=false;s_status=(system_update_status_t){0};s_cache=(release_cache_t){0};assert(system_update_available(NULL));
@@ -219,15 +238,31 @@ int main(void) {
     test_offline_check_backoff();
     deny_job=true;system_update_check();assert(system_update_status().state==UPDATE_BUSY);deny_job=false;
     connection=ESP_ERR_NOT_FOUND;system_update_check();assert(system_update_status().state==UPDATE_NO_WIFI);connection=ESP_OK;
-    bad_image=true;system_update_download();assert(system_update_status().state==UPDATE_VERIFY_ERROR && aborts==1 && !arms);bad_image=false;
-    interrupt=true;system_update_download();assert(system_update_status().state==UPDATE_CANCELLED && aborts==2 && !arms);interrupt=false;
-    truncate=true;system_update_download();assert(system_update_status().state==UPDATE_NETWORK_ERROR && aborts==3 && !arms);truncate=false;
+    bad_image=true;system_update_download();assert(system_update_status().state==UPDATE_VERIFY_ERROR && aborts==2 && !arms);bad_image=false;
+    interrupt=true;system_update_download();assert(system_update_status().state==UPDATE_CANCELLED && aborts==3 && !arms);interrupt=false;
+    truncate=true;system_update_download();assert(system_update_status().state==UPDATE_NETWORK_ERROR && aborts==4 && !arms);truncate=false;
     drop_once=invalid_range=true;system_update_download();assert(system_update_status().state==UPDATE_NETWORK_ERROR && !arms);invalid_range=false;
     served_project="Other";system_update_download();assert(system_update_status().state==UPDATE_VERIFY_ERROR && !arms);served_project="Read_Pico";
     served_version="v0.2.1";system_update_download();assert(system_update_status().state==UPDATE_VERIFY_ERROR && !arms);served_version="v0.3.0";
-    make_manifest(board,"v0.4.0",sizeof(image),hex);unsigned previous=ends;system_update_download();assert(system_update_status().state==UPDATE_AVAILABLE && ends==previous && !arms);
-    make_manifest(board,"v0.3.0",sizeof(image),hex);system_update_check();
-    drop_once=true;range_requests=0;system_update_download();assert(system_update_status().state==UPDATE_STAGED && !arms && range_requests==1);
+    // 选定的新版不能被旧缓存或同版本的另一份摘要替换。/ Pin the accepted version and digest across stale mirrors.
+    make_manifest(board,"v0.2.2",sizeof(image),hex); system_update_check();
+    assert(system_update_status().state==UPDATE_NETWORK_ERROR && !strcmp(system_update_status().available,"v0.3.0"));
+    snprintf(mirror_body,sizeof(mirror_body),"%s",manifest);stale_mirror=0;
+    make_manifest(board,"v0.4.0",sizeof(image),hex);unsigned previous=ends;system_update_download();
+    assert(system_update_status().state==UPDATE_AVAILABLE && !strcmp(system_update_status().available,"v0.4.0") && ends==previous && !arms);
+    served_version="v0.4.0";stale_mirror=-1;
+    make_manifest(board,served_version,sizeof(image),"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");system_update_download();
+    assert(system_update_status().state==UPDATE_VERIFY_ERROR && ends==previous && !arms);
+    // 首个站点 TLS 失败，次站下载中途掉线，第三站忽略 Range。最终字节必须完全一致。
+    // First source TLS failure, second source drops, third sends a full 200 response for the range.
+    make_manifest(board,served_version,sizeof(image),hex);
+    memset(image_reads,0,sizeof(image_reads));blocked_manifest=0;ignore_range=drop_once=true;range_requests=0;
+    system_update_download();assert(system_update_status().state==UPDATE_STAGED && !arms && range_requests==1);
+    assert(image_reads[0]==0 && image_reads[1]==1 && image_reads[2]==1);
+    assert(written==sizeof(image) && !memcmp(image,received,written));
+    s_staged=NULL;blocked_manifest=-1;ignore_range=false;
+    memset(image_reads,0,sizeof(image_reads));corrupt_mirror=0;system_update_download();
+    assert(system_update_status().state==UPDATE_STAGED && !arms && image_reads[0]==1 && image_reads[1]==1);
     assert(written==sizeof(image) && !memcmp(image,received,written));system_update_restart();assert(!arms && system_update_status().state==UPDATE_RESTART_BUSY);
     ready_to_restart=true;if(!setjmp(reboot))system_update_restart();assert(arms==1);
     system_update_boot_ok();assert(!accepts);is_pending=true;system_update_boot_ok();system_update_boot_failed();assert(accepts==1 && rolls==1);

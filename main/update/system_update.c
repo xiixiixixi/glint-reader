@@ -25,7 +25,18 @@
 #include "read_pico_transfer.h"
 #include "weread.h"
 
-#define BASE "https://xiixiixixi.github.io/glint-reader/"
+// HTTPS 只访问发布所用的固定仓库与镜像。/ Only the fixed release repository and its mirrors can supply update data.
+static const struct {
+    const char* base;
+    const char* manifest;
+} sources[] = {
+    {"https://gcore.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/", "stable/update.json"},
+    {"https://testingcf.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/", "stable/update.json"},
+    {"https://xiixiixixi.github.io/glint-reader/", "update.json"},
+    {"https://raw.githubusercontent.com/xiixiixixi/glint-reader/updates/", "stable/update.json"},
+    {"https://fastly.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/", "stable/update.json"},
+};
+#define SOURCE_COUNT (sizeof(sources) / sizeof(sources[0]))
 #define TAG "system_update"
 #define US_PER_SEC 1000000LL
 #define DAY_SECONDS 86400
@@ -160,13 +171,14 @@ static esp_http_client_handle_t open_download(const char* url, headers_t* header
         if (length == -ESP_ERR_HTTP_EAGAIN) vTaskDelay(pdMS_TO_TICKS(80));
     } while (length == -ESP_ERR_HTTP_EAGAIN);
     if (length < 0) goto fail;
-    if (offset) {
+    if (headers->status == 206 && offset) {
         char range[80];
         snprintf(range, sizeof(range), "bytes %u-%u/%u", (unsigned)offset,
                  (unsigned)(expected_size - 1), (unsigned)expected_size);
-        if (headers->status != 206 || strcmp(range, headers->range) != 0) goto fail;
+        if (strcmp(range, headers->range) != 0) goto fail;
     } else if (headers->status != 200) goto fail;
-    if (expected_size && length && (uint64_t)length != expected_size - offset) goto fail;
+    const size_t response_offset = headers->status == 206 ? offset : 0;
+    if (expected_size && length && (uint64_t)length != expected_size - response_offset) goto fail;
     esp_http_client_set_timeout_ms(http, 1500);
     return http;
 fail:
@@ -185,9 +197,11 @@ static int read_block(esp_http_client_handle_t http, void* dest, size_t cap) {
     return -1;
 }
 
-static system_update_state_t fetch_manifest(update_release_t* release) {
+static system_update_state_t read_manifest(unsigned source, update_release_t* release) {
+    char url[160];
+    snprintf(url, sizeof(url), "%s%s", sources[source].base, sources[source].manifest);
     headers_t headers;
-    esp_http_client_handle_t http = open_download(BASE "update.json", &headers, 0, 0);
+    esp_http_client_handle_t http = open_download(url, &headers, 0, 0);
     if (!http) return UPDATE_NETWORK_ERROR;
     char* body = malloc(2049);
     size_t size = 0;
@@ -212,34 +226,88 @@ static system_update_state_t fetch_manifest(update_release_t* release) {
     return state;
 }
 
+// 版本号及已见版本的摘要都是单调约束，滞后的镜像不能撤掉已有提醒。
+// Never replace a known release by an older mirror response or different bytes for the same version.
+static system_update_state_t fetch_manifest(update_release_t* release, unsigned* source_out) {
+    system_update_state_t best = UPDATE_NETWORK_ERROR;
+    bool rejected = false;
+    for (unsigned i = 0; i < SOURCE_COUNT && !atomic_load(&s_job.cancel); ++i) {
+        update_release_t candidate = {0};
+        system_update_state_t state = read_manifest(i, &candidate);
+        if (state == UPDATE_UNSUPPORTED) return state;
+        if (state != UPDATE_CURRENT && state != UPDATE_AVAILABLE) {
+            if (state == UPDATE_VERIFY_ERROR) rejected = true;
+            continue;
+        }
+        int current_order;
+        if (!update_version_compare(candidate.version, system_update_version(), &current_order) || current_order < 0) continue;
+        int cache_order = 1;
+        if (s_job.release.version[0] && update_version_compare(candidate.version, s_job.release.version, &cache_order)) {
+            if (cache_order < 0) continue;
+            if (!cache_order && (candidate.size != s_job.release.size ||
+                memcmp(candidate.sha256, s_job.release.sha256, sizeof(candidate.sha256)) != 0)) {
+                rejected = true;
+                continue;
+            }
+        }
+        if ((best == UPDATE_CURRENT || best == UPDATE_AVAILABLE) && !strcmp(candidate.version, release->version)) break;
+        *release = candidate;
+        *source_out = i;
+        best = state;
+        // 新发现的版本或用户刚选定的版本可以直接使用。/ A newly discovered or explicitly selected offer needs no further probe.
+        if (state == UPDATE_AVAILABLE && (cache_order > 0 || s_job.install)) break;
+    }
+    if (best == UPDATE_NETWORK_ERROR && rejected) return UPDATE_VERIFY_ERROR;
+    return best;
+}
+
 static system_update_state_t receive_image(const update_release_t* release, esp_ota_handle_t handle,
-                                          psa_hash_operation_t* hash, uint8_t* block) {
-    char url[160];
-    snprintf(url, sizeof(url), BASE "firmware/%s/Read_Pico.bin", release->version);
-    unsigned offset = 0;
-    for (unsigned attempt = 0; attempt < 4 && !atomic_load(&s_job.cancel); ++attempt) {
+                                          psa_hash_operation_t* hash, uint8_t* block, unsigned first,
+                                          unsigned* last_source) {
+    unsigned offset = 0, stalled = 0;
+    for (unsigned attempt = 0; attempt < 128 && stalled < SOURCE_COUNT * 2 && !atomic_load(&s_job.cancel); ++attempt) {
+        unsigned source = (first + attempt) % SOURCE_COUNT;
+        *last_source = source;
+        char url[176];
+        snprintf(url, sizeof(url), "%sfirmware/%s/Read_Pico.bin", sources[source].base, release->version);
         headers_t headers;
+        unsigned initial = offset;
         esp_http_client_handle_t http = open_download(url, &headers, offset, release->size);
-        if (!http) continue;
+        if (!http) { ++stalled; continue; }
+        ESP_LOGI(TAG, "image source %u, offset %u, HTTP %d", source + 1, offset, headers.status);
+        unsigned position = headers.status == 206 ? offset : 0;
         system_update_state_t result = UPDATE_NETWORK_ERROR;
         int got;
         while ((got = read_block(http, block, BLOCK)) > 0) {
-            if ((unsigned)got > release->size - offset) { result = UPDATE_VERIFY_ERROR; break; }
-            if (psa_hash_update(hash, block, got) != PSA_SUCCESS) { result = UPDATE_VERIFY_ERROR; break; }
-            if (esp_ota_write(handle, block, got) != ESP_OK) { result = UPDATE_FLASH_ERROR; break; }
-            offset += (unsigned)got;
-            set_state(UPDATE_DOWNLOADING, offset * 100u / release->size);
-            if (offset == release->size && esp_http_client_is_complete_data_received(http)) break;
+            if ((unsigned)got > release->size - position) break;
+            // 镜像忽略 Range 时从完整响应跳过已写前缀。/ A full response may safely skip the already-written prefix.
+            unsigned skip = offset - position;
+            if (skip > (unsigned)got) skip = (unsigned)got;
+            position += (unsigned)got;
+            unsigned append = (unsigned)got - skip;
+            if (append) {
+                if (psa_hash_update(hash, block + skip, append) != PSA_SUCCESS) { result = UPDATE_VERIFY_ERROR; break; }
+                if (esp_ota_write(handle, block + skip, append) != ESP_OK) { result = UPDATE_FLASH_ERROR; break; }
+                offset += append;
+                set_state(UPDATE_DOWNLOADING, offset * 100u / release->size);
+            }
+            if (position == release->size && esp_http_client_is_complete_data_received(http)) {
+                result = UPDATE_STAGED;
+                break;
+            }
         }
-        if (offset == release->size && result == UPDATE_NETWORK_ERROR)
-            result = esp_http_client_is_complete_data_received(http) ? UPDATE_STAGED : UPDATE_VERIFY_ERROR;
+        if (!got && offset == release->size && position == offset && esp_http_client_is_complete_data_received(http))
+            result = UPDATE_STAGED;
         esp_http_client_cleanup(http);
         if (result != UPDATE_NETWORK_ERROR) return result;
+        if (offset == release->size) return UPDATE_VERIFY_ERROR;
+        stalled = initial == offset ? stalled + 1 : 0;
     }
     return UPDATE_NETWORK_ERROR;
 }
 
-static system_update_state_t stage(const update_release_t* release) {
+static system_update_state_t stage(const update_release_t* release, unsigned* source, bool* bad_digest) {
+    *bad_digest = false;
     const esp_partition_t* target = esp_ota_get_next_update_partition(NULL);
     if (!target || target == esp_ota_get_running_partition() || release->size > target->size)
         return UPDATE_UNSUPPORTED;
@@ -250,13 +318,13 @@ static system_update_state_t stage(const update_release_t* release) {
     if (!block || psa_crypto_init() != PSA_SUCCESS || psa_hash_setup(&hash, PSA_ALG_SHA_256) != PSA_SUCCESS) goto done;
     if (esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) goto done;
     ESP_LOGI(TAG, "staging %s into %s, %u bytes", release->version, target->label, (unsigned)release->size);
-    result = receive_image(release, handle, &hash, block);
+    result = receive_image(release, handle, &hash, block, *source, source);
     if (result != UPDATE_STAGED || atomic_load(&s_job.cancel)) goto done;
     uint8_t digest[32];
     size_t bytes;
     result = UPDATE_VERIFY_ERROR;
-    if (psa_hash_finish(&hash, digest, sizeof(digest), &bytes) != PSA_SUCCESS ||
-        bytes != sizeof(digest) || memcmp(digest, release->sha256, bytes) != 0) goto done;
+    if (psa_hash_finish(&hash, digest, sizeof(digest), &bytes) != PSA_SUCCESS || bytes != sizeof(digest)) goto done;
+    if (memcmp(digest, release->sha256, bytes) != 0) { *bad_digest = true; goto done; }
     esp_err_t verified = esp_ota_end(handle);
     handle = 0;
     if (verified != ESP_OK) goto done;
@@ -278,11 +346,21 @@ done:
 static void run_connected(void* unused) {
     (void)unused;
     update_release_t release = {0};
-    system_update_state_t state = fetch_manifest(&release);
+    unsigned source = 0;
+    system_update_state_t state = fetch_manifest(&release, &source);
     if (!atomic_load(&s_job.cancel) && (state == UPDATE_AVAILABLE || state == UPDATE_CURRENT)) {
         save_cache(&release);
         if (s_job.install && state == UPDATE_AVAILABLE &&
-            strcmp(s_job.release.version, release.version) == 0) state = stage(&release);
+            strcmp(s_job.release.version, release.version) == 0) {
+            bool bad_digest;
+            state = stage(&release, &source, &bad_digest);
+            if (bad_digest && !atomic_load(&s_job.cancel)) {
+                // 摘要不符时舍弃整个暂存镜像，限一次从另一来源重写。/ Discard unauthenticated bytes and restart once from another source.
+                source = (source + 1) % SOURCE_COUNT;
+                set_state(UPDATE_DOWNLOADING, 0);
+                state = stage(&release, &source, &bad_digest);
+            }
+        }
     }
     if (atomic_load(&s_job.cancel)) {
         portENTER_CRITICAL(&s_lock);

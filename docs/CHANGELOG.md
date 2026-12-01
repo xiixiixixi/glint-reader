@@ -3,6 +3,10 @@
 按日期和作者简述对用户可见的功能变化；详细实现历史见 Git。使用方法见 [README](../README.zh-CN.md)。
 User-visible changes by date and author; Git retains implementation history. See [README](../README.md) for usage.
 
+## v0.3.1 · 更新下载备用地址
+
+- 小纸无法连接某个更新站点时，会自动尝试同一固件的备用地址，并核对下载内容。当前阅读位置、账号和书库都保留。
+
 ## v0.3.0 · 跨设备续读与系统更新
 
 - 微信读书正文可查询云端位置，在「继续云端位置」和「保留本页」之间选择，也可以手动重新同步。手机和小纸字号不同，仍会按章节文字定位。
