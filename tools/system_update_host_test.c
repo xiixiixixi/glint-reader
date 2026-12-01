@@ -62,7 +62,8 @@ static const char* const allowed[] = {
     "https://raw.githubusercontent.com/xiixiixixi/glint-reader/updates/",
     "https://fastly.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/",
 };
-static int stale_mirror = -1, blocked_manifest = -1, corrupt_mirror = -1;
+static int blocked_manifest = -1, corrupt_mirror = -1;
+static unsigned stale_manifests, manifest_reads[5];
 static unsigned image_reads[5];
 static bool ignore_range;
 static uint8_t image[9512], received[sizeof(image)];
@@ -101,8 +102,8 @@ static esp_http_client_handle_t esp_http_client_init(const esp_http_client_confi
     assert(path);
     h->is_image=!strncmp(path,"firmware/v",10);
     if (h->is_image) { assert(strstr(path,"/Read_Pico.bin")); ++image_reads[h->mirror]; }
-    else { assert(!strcmp(path,h->mirror==2?"update.json":"stable/update.json")); ++checks; }
-    h->body=(int)h->mirror==stale_mirror?mirror_body:manifest;
+    else { assert(!strcmp(path,h->mirror==2?"update.json":"stable/update.json")); ++checks; ++manifest_reads[h->mirror]; }
+    h->body=(stale_manifests & (1u << h->mirror))?mirror_body:manifest;
     h->length=h->is_image?sizeof(image):strlen(h->body);
     return h;
 }
@@ -231,6 +232,15 @@ int main(void) {
     make_manifest(board,served_version,4194305,hex);assert(!update_manifest_parse(manifest,strlen(manifest),&parsed));
     make_manifest(board,served_version,sizeof(image),"zz");assert(!update_manifest_parse(manifest,strlen(manifest),&parsed));
     make_manifest(board,"v0.2.2",sizeof(image),hex);system_update_check();assert(system_update_status().state==UPDATE_CURRENT && !system_update_available(NULL));
+    // 两个缓存都等于已装版本，发布站能发现真正的新版；发布站不可达时只用一次额外检查。
+    // Two cached mirrors report installed; consult the publisher, with bounded work if unreachable.
+    snprintf(mirror_body,sizeof(mirror_body),"%s",manifest);stale_manifests=3;
+    make_manifest(board,served_version,sizeof(image),hex);
+    memset(manifest_reads,0,sizeof(manifest_reads));blocked_manifest=2;system_update_check();
+    assert(system_update_status().state==UPDATE_CURRENT && manifest_reads[2]==1 && manifest_reads[3]==0);
+    blocked_manifest=-1;system_update_check();
+    assert(!strcmp(system_update_status().available,served_version) && manifest_reads[2]==2);
+    stale_manifests=0;
     make_manifest(board,served_version,sizeof(image),hex);strcat(manifest,"!");assert(!update_manifest_parse(manifest,strlen(manifest),&parsed));
     make_manifest(board,served_version,sizeof(image),hex);system_update_check();assert(system_update_available(NULL) && !arms);
     s_loaded=false;s_status=(system_update_status_t){0};s_cache=(release_cache_t){0};assert(system_update_available(NULL));
@@ -247,10 +257,10 @@ int main(void) {
     // 选定的新版不能被旧缓存或同版本的另一份摘要替换。/ Pin the accepted version and digest across stale mirrors.
     make_manifest(board,"v0.2.2",sizeof(image),hex); system_update_check();
     assert(system_update_status().state==UPDATE_NETWORK_ERROR && !strcmp(system_update_status().available,"v0.3.0"));
-    snprintf(mirror_body,sizeof(mirror_body),"%s",manifest);stale_mirror=0;
+    snprintf(mirror_body,sizeof(mirror_body),"%s",manifest);stale_manifests=1;
     make_manifest(board,"v0.4.0",sizeof(image),hex);unsigned previous=ends;system_update_download();
     assert(system_update_status().state==UPDATE_AVAILABLE && !strcmp(system_update_status().available,"v0.4.0") && ends==previous && !arms);
-    served_version="v0.4.0";stale_mirror=-1;
+    served_version="v0.4.0";stale_manifests=0;
     make_manifest(board,served_version,sizeof(image),"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");system_update_download();
     assert(system_update_status().state==UPDATE_VERIFY_ERROR && ends==previous && !arms);
     // 首个站点 TLS 失败，次站下载中途掉线，第三站忽略 Range。最终字节必须完全一致。

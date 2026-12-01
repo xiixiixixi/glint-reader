@@ -29,12 +29,13 @@
 static const struct {
     const char* base;
     const char* manifest;
+    bool publisher;
 } sources[] = {
-    {"https://gcore.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/", "stable/update.json"},
-    {"https://testingcf.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/", "stable/update.json"},
-    {"https://xiixiixixi.github.io/glint-reader/", "update.json"},
-    {"https://raw.githubusercontent.com/xiixiixixi/glint-reader/updates/", "stable/update.json"},
-    {"https://fastly.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/", "stable/update.json"},
+    {"https://gcore.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/", "stable/update.json", false},
+    {"https://testingcf.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/", "stable/update.json", false},
+    {"https://xiixiixixi.github.io/glint-reader/", "update.json", true},
+    {"https://raw.githubusercontent.com/xiixiixixi/glint-reader/updates/", "stable/update.json", true},
+    {"https://fastly.jsdelivr.net/gh/xiixiixixi/glint-reader@updates/", "stable/update.json", false},
 };
 #define SOURCE_COUNT (sizeof(sources) / sizeof(sources[0]))
 #define TAG "system_update"
@@ -230,13 +231,14 @@ static system_update_state_t read_manifest(unsigned source, update_release_t* re
 // Never replace a known release by an older mirror response or different bytes for the same version.
 static system_update_state_t fetch_manifest(update_release_t* release, unsigned* source_out) {
     system_update_state_t best = UPDATE_NETWORK_ERROR;
-    bool rejected = false;
+    bool rejected = false, matching_current = false;
     for (unsigned i = 0; i < SOURCE_COUNT && !atomic_load(&s_job.cancel); ++i) {
         update_release_t candidate = {0};
         system_update_state_t state = read_manifest(i, &candidate);
         if (state == UPDATE_UNSUPPORTED) return state;
         if (state != UPDATE_CURRENT && state != UPDATE_AVAILABLE) {
             if (state == UPDATE_VERIFY_ERROR) rejected = true;
+            if (state == UPDATE_NETWORK_ERROR && sources[i].publisher && matching_current) break;
             continue;
         }
         int current_order;
@@ -250,12 +252,15 @@ static system_update_state_t fetch_manifest(update_release_t* release, unsigned*
                 continue;
             }
         }
-        if ((best == UPDATE_CURRENT || best == UPDATE_AVAILABLE) && !strcmp(candidate.version, release->version)) break;
+        bool same = (best == UPDATE_CURRENT || best == UPDATE_AVAILABLE) && !strcmp(candidate.version, release->version);
+        if (state == UPDATE_CURRENT && same) matching_current = true;
         *release = candidate;
         *source_out = i;
         best = state;
         // 新发现的版本或用户刚选定的版本可以直接使用。/ A newly discovered or explicitly selected offer needs no further probe.
-        if (state == UPDATE_AVAILABLE && (cache_order > 0 || s_job.install)) break;
+        if (state == UPDATE_AVAILABLE && (cache_order > 0 || s_job.install || same)) break;
+        // 两个 CDN 节点可能共用旧缓存；报告已最新前再向发布站核对。/ CDN mirrors may share stale data. Ask the publisher before confirming no update.
+        if (state == UPDATE_CURRENT && sources[i].publisher) break;
     }
     if (best == UPDATE_NETWORK_ERROR && rejected) return UPDATE_VERIFY_ERROR;
     return best;

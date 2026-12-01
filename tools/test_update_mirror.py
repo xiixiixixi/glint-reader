@@ -36,6 +36,23 @@ class UpdateMirrorTest(TestCase):
             self.assertEqual((mirror / "stable/update.json").read_bytes(), (site / "update.json").read_bytes())
             self.assertEqual((mirror / first.relative_to(site)).read_bytes(), first.read_bytes())
             self.assertEqual((mirror / second.relative_to(site)).read_bytes(), second.read_bytes())
+            expected = (site / "update.json").read_bytes()
+            verified = second.read_bytes()
+            modified = verified[:-1] + bytes([verified[-1] ^ 1])
+            second.write_bytes(modified)
+            replacement = json.loads(expected)
+            replacement["sha256"] = hashlib.sha256(modified).hexdigest()
+            (site / "update.json").write_text(json.dumps(replacement))
+            with self.assertRaisesRegex(ValueError, "different manifest"):
+                publish(site, mirror)
+            self.assertEqual((mirror / "stable/update.json").read_bytes(), expected)
+            (site / "update.json").write_bytes(expected)
+            second.write_bytes(verified)
+            target = mirror / second.relative_to(site)
+            target.write_bytes(modified)
+            with self.assertRaisesRegex(ValueError, "immutable"):
+                publish(site, mirror)
+            target.write_bytes(verified)
             second.write_bytes(b"broken")
             with self.assertRaisesRegex(ValueError, "does not match"):
                 publish(site, mirror)
