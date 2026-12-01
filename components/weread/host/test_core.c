@@ -947,6 +947,14 @@ static void make_tmp_dir(void) {
 
 static void test_store(void) {
     make_tmp_dir();
+    char owner_a[33], owner_b[33], queue_a[WR_PATH_MAX], queue_b[WR_PATH_MAX], guest[WR_PATH_MAX];
+    wr_md5_hex("account-a", 9, owner_a);
+    wr_md5_hex("account-b", 9, owner_b);
+    CHECK(wr_pending_account_path(s_tmp_dir, owner_a, owner_a, queue_a) && strstr(queue_a, "/pending.bin"));
+    CHECK(wr_pending_account_path(s_tmp_dir, owner_a, owner_b, queue_b) && strstr(queue_b, owner_b));
+    CHECK(wr_pending_account_path(s_tmp_dir, owner_b, owner_a, queue_a) && strstr(queue_a, "/pending.bin"));
+    CHECK(wr_pending_account_path(s_tmp_dir, owner_b, "", guest) && strstr(guest, "/pending-guest.bin"));
+    CHECK(!wr_pending_account_path(s_tmp_dir, owner_a, "../bad", guest));
     char index_dir[600], txt_path[600], index_path[600], pending_path[600];
     snprintf(index_dir, sizeof(index_dir), "%s/../idx", s_tmp_dir);
     snprintf(pending_path, sizeof(pending_path), "%s/../pending.bin", s_tmp_dir);
@@ -1186,14 +1194,46 @@ static void test_store(void) {
     CHECK(wr_pending_claim(&pending) == WR_OK);
     claimed_b = pending.slots[1];
     CHECK(wr_pending_update(&pending, &newer, "book-new", "新书", NULL, 7, true, 1070) == WR_OK);
-    CHECK(pending.slots[1].seconds == 7 && pending.slots[1].inflight == 0 && pending.slots[1].psvts[0] == '\0');
-    CHECK(wr_pending_settle(&pending, 1, &claimed_b, 50, true) == WR_ERR_ARG && pending.slots[1].position_dirty);
+    CHECK(pending.slots[1].inflight == 50 && !strcmp(pending.slots[1].book_id, "book-b"));
+    int extra_i = WR_PENDING_SLOTS;
+    CHECK(wr_pending_capacity(&pending) == WR_PENDING_SLOTS + 1);
+    CHECK(wr_pending_at(&pending, extra_i)->seconds == 7 && !strcmp(wr_pending_at(&pending, extra_i)->book_id, "book-new"));
+    CHECK(wr_pending_settle(&pending, 1, &claimed_b, 50, true) == WR_OK);
+    CHECK(wr_pending_claim_chunk(&pending, extra_i, "book-new", 5) == WR_OK);
+    CHECK(wr_pending_at(&pending, extra_i)->seconds == 2 && wr_pending_at(&pending, extra_i)->inflight == 5);
+    CHECK(wr_pending_load(&reloaded, pending_path) == WR_OK && wr_pending_at(&reloaded, extra_i)->seconds == 2);
+    wr_pending_free(&reloaded);
+    CHECK(wr_pending_claim_chunk(&pending, extra_i, "book-new", 1) != WR_OK);
+    wr_cloud_progress_t remote = {.chapter_uid = "99", .chapter_offset=0, .has_chapter_offset=true, .update_time=1800000002};
+    wr_pending_t local = {.chapter_uid=96,.updated_s=1800000001,.position_dirty=true};
+    CHECK(wr_progress_protect_remote(&local,&remote));
+    local.updated_s++;
+    CHECK(wr_progress_protect_remote(&local,&remote));
+    local.updated_s++;
+    CHECK(!wr_progress_protect_remote(&local,&remote));
+    local.position_dirty=false;
+    CHECK(wr_progress_protect_remote(&local,&remote));
+    local.chapter_uid=99;
+    CHECK(!wr_progress_protect_remote(&local,&remote));
+    local.chapter_uid=96;
+    local.position_dirty = true;
+    local.updated_s = 0;
+    remote.update_time = 0;
+    local.rejected_remote = wr_remote_key(&remote);
+    CHECK(!wr_progress_protect_remote(&local, &remote));
+    remote.chapter_offset++;
+    CHECK(wr_progress_protect_remote(&local, &remote));
+    CHECK(wr_pending_update_choice(&pending,&newer,"book-new","书",NULL,0,true,0,local.rejected_remote)==WR_OK);
+    CHECK(wr_pending_load(&reloaded,pending_path)==WR_OK);
+    CHECK(wr_remote_key_matches(wr_pending_at(&reloaded,extra_i)->rejected_remote,local.rejected_remote));
+    wr_pending_free(&reloaded);
     // 损坏的文件报错并清空表。/ A damaged file reports an error and clears the table.
     FILE* bad = fopen(pending_path, "wb");
     if (bad) {
         fputs("garbage", bad);
         fclose(bad);
     }
+    wr_pending_free(&pending);
     CHECK(wr_pending_load(&pending, pending_path) == WR_ERR_IO && !pending.slots[0].in_use);
 }
 
@@ -1233,7 +1273,12 @@ static void test_cloud_progress(void) {
         "\"chapterOffset\":77,\"updateTime\":1609459200,\"appId\":\"web\"}]}";
     CHECK(wr_parse_cloud_progress(body, sizeof(body) - 1, "book-1", &cloud));
     CHECK(cloud.percent_x100 == 425 && cloud.has_chapter_offset && cloud.chapter_offset == 77 && cloud.update_time == 1609459200);
+    CHECK(cloud.has_chapter_idx && cloud.chapter_idx == 3);
     CHECK_STR(cloud.chapter_uid, "31415");
+    const char nested[] = "{\"bookId\":\"wrong\",\"book\":{\"progress\":7}}";
+    CHECK(!wr_parse_cloud_progress(nested, strlen(nested), "book-1", &cloud));
+    const char millis[] = "{\"progress\":7,\"updateTime\":\"1609459200000\"}";
+    CHECK(wr_parse_cloud_progress(millis, strlen(millis), "book-1", &cloud) && cloud.update_time == 1609459200);
     // 别的书不算；没有 bookId 的对象算；坏 JSON 报错。/ Another book does not count; an object without
     // bookId does; damaged JSON fails.
     CHECK(!wr_parse_cloud_progress(body, sizeof(body) - 1, "book-2", &cloud));
@@ -1244,6 +1289,10 @@ static void test_cloud_progress(void) {
     static const char first_page[] = "{\"progress\":1,\"chapterUid\":7,\"chapterOffset\":\"0\"}";
     CHECK(wr_parse_cloud_progress(first_page, sizeof(first_page) - 1, "any", &cloud) &&
           cloud.has_chapter_offset && cloud.chapter_offset == 0);
+    const char empty[] = "{\"updated\":[]}";
+    CHECK(wr_parse_cloud_progress(empty, strlen(empty), "any", &cloud) && !cloud.chapter_uid[0]);
+    const char error[] = "{\"errCode\":-2012,\"updated\":[]}";
+    CHECK(!wr_parse_cloud_progress(error, strlen(error), "any", &cloud));
     CHECK(!wr_parse_cloud_progress("not json", 8, "any", &cloud));
     CHECK(!wr_parse_cloud_progress(NULL, 0, "any", &cloud));
 }
@@ -1295,6 +1344,37 @@ static void test_cloud_reading_today(void) {
     CHECK(wr_reading_today_fetch(&client, &returned_day, &seconds) == WR_ERR_AUTH && g_mock.cloud_requests == calls);
 }
 
+static void test_mixed_position(void) {
+    wr_index_entry_t entry = {.chapter_uid = 7, .native_len = 1020};
+    wr_index_t idx = {.count = 1, .entries = &entry};
+    snprintf(idx.txt_path, sizeof(idx.txt_path), "/tmp/glint-anchor-XXXXXX");
+    int fd = mkstemp(idx.txt_path);
+    FILE* f = fd >= 0 ? fdopen(fd, "wb+") : NULL;
+    CHECK(f != NULL);
+    if (!f) return;
+    fputs("标题\n", f);
+    for (int i = 0; i < 1015; ++i) fputc('A', f);
+    uint64_t emoji = (uint64_t)ftell(f);
+    fputs("🐈中x\n", f);
+    idx.txt_size = (uint64_t)ftell(f);
+    fflush(f);
+    uint64_t off;
+    wr_position_t pos;
+    CHECK(wr_index_text_offset(&idx, 7, 0, &off) && off == 0);
+    CHECK(wr_index_text_offset(&idx, 7, 1015, &off) && off == emoji);
+    CHECK(wr_index_text_offset(&idx, 7, 1016, &off) && off == emoji);
+    CHECK(wr_index_text_offset(&idx, 7, 1017, &off) && off == emoji + 4);
+    CHECK(wr_index_text_offset(&idx, 7, 1018, &off) && off == emoji + 7);
+    CHECK(wr_index_position(&idx, emoji + 2, f, &pos) && pos.chapter_offset == 1015);
+    CHECK(wr_index_position(&idx, emoji + 4, f, &pos) && pos.chapter_offset == 1017);
+    CHECK(!wr_index_text_offset(&idx, 9, 1, &off));
+    CHECK(!wr_index_text_offset(&idx, 7, 1021, &off));
+    entry.native_len = 1025;
+    CHECK(!wr_index_text_offset(&idx, 7, 1023, &off));
+    fclose(f);
+    remove(idx.txt_path);
+}
+
 int main(void) {
     test_hash();
     test_ids();
@@ -1305,6 +1385,7 @@ int main(void) {
     test_parse();
     test_client_flow();
     test_store();
+    test_mixed_position();
     test_mem_hooks();
     test_cloud_progress();
     test_cloud_reading_today();

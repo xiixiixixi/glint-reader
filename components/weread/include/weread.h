@@ -89,6 +89,8 @@ typedef void (*weread_network_job_t)(void* context, esp_err_t connection);
 bool weread_network_job_start(weread_network_job_t job, void* context);
 /// 中断此任务的连接等待，已接受的回调仍会运行一次。/ Interrupt connection setup for this job; an accepted callback still runs exactly once.
 void weread_network_job_cancel(void* context);
+/// 在内部栈上执行闪存操作。/ Run a flash operation on an internal stack and wait for completion.
+bool weread_net_run_on_flash_stack(void (*run)(void*), void* context);
 
 weread_state_t weread_state(void);
 /// 最近一次状态文字，界面直接显示。/ The latest status text for the page to show.
@@ -158,6 +160,26 @@ void weread_cloud_today_refresh(void);
 weread_cloud_today_state_t weread_cloud_today(uint64_t* seconds);
 
 /* ---- 阅读器钩子 / Reader hooks ---- */
+
+typedef enum {
+    WR_RESUME_NONE, WR_RESUME_LOADING, WR_RESUME_SAME, WR_RESUME_AVAILABLE,
+    WR_RESUME_OFFLINE, WR_RESUME_UNMAPPED, WR_RESUME_LOCAL_NEWER,
+} weread_resume_state_t;
+
+typedef struct {
+    uint32_t txt_offset;
+    uint32_t percent_x100;
+    uint32_t chapter_idx;
+    uint32_t update_time;
+} weread_reader_cloud_t;
+
+/// 云位置只作提示；选择后才移页。/ Only the reader applies a suggested position.
+weread_resume_state_t weread_reader_cloud(weread_reader_cloud_t* out);
+void weread_reader_sync_refresh(void);
+void weread_reader_accept_cloud(void);
+void weread_reader_keep_local(void);
+/// UI 线程为后台上报保存单笔发送标记与回执。/ UI thread journals each outgoing time report and receipt.
+void weread_sync_pump(void);
 
 /// 打开一本书时调用。是微信读书下载的书则开始计时并触发上传，返回 true。
 /// Called when a book opens. A WeRead download starts time tracking and an upload; returns true.

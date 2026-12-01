@@ -26,6 +26,13 @@ jobs:
           idf.py -DSDKCONFIG_DEFAULTS=sdkconfig.ci set-target esp32s3
           idf.py -DSDKCONFIG_DEFAULTS=sdkconfig.ci build
 
+      - name: Check reading sync and system updates
+        shell: bash
+        run: |
+          make -C components/weread/host test
+          python3 tools/book_ui_host_test.py
+          bash tools/run_system_update_host_tests.sh
+
       - name: size
         shell: bash
         run: |

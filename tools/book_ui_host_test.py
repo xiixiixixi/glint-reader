@@ -67,7 +67,8 @@ static EpdRect ui_row_rect(int i,int count,int y,int h){return ui_grid_rect(i,co
 static char s_query[65],s_search_draft[65],s_batch_message[128];
 static bool s_batch_confirm,s_batch_delete;
 static bool read_pico_search_match(const char* name,const char* query){return !*query||strstr(name,query)!=NULL;}
-static int book_chapter_count(void){return 1;}
+static int test_chapter_count=1;
+static size_t book_chapter_count(void){return (size_t)test_chapter_count;}
 #define BOOK_TOC_ROWS 10
 static int s_filter;
 static bool s_recent_sort;
@@ -132,7 +133,21 @@ static void free_image(void);
 static int test_save_error,test_last_error,test_save_calls,test_last_calls;
 static size_t book_layout_page_count(void){return 3;}
 static size_t book_layout_page_start_offset(size_t page){return page*100;}
-static uint32_t book_chapter_byte_offset(size_t chapter){return (uint32_t)chapter;}
+static uint32_t test_chapter_span=1;
+static uint32_t book_chapter_byte_offset(size_t chapter){return (uint32_t)chapter*test_chapter_span;}
+static uint32_t book_total_bytes(void){return s_file_size;}
+enum {WR_RESUME_NONE,WR_RESUME_AVAILABLE};
+typedef struct {uint32_t txt_offset;int64_t update_time;} weread_reader_cloud_t;
+static int s_cloud_state,test_cloud_state;
+static weread_reader_cloud_t s_cloud_position,test_cloud_position;
+static bool s_cloud_jump_failed,test_load_ok=true;
+static size_t test_loaded_chapter,test_loaded_offset;
+static unsigned test_loads,test_refreshes,test_accepted,test_kept;
+static bool load_chapter(app_ctx_t* ctx,size_t chapter,size_t off,bool last){(void)ctx;assert(!last);++test_loads;test_loaded_chapter=chapter;test_loaded_offset=off;return test_load_ok;}
+static int weread_reader_cloud(weread_reader_cloud_t* out){*out=test_cloud_position;return test_cloud_state;}
+static void weread_reader_sync_refresh(void){++test_refreshes;}
+static void weread_reader_keep_local(void){++test_kept;}
+static void weread_reader_accept_cloud(void){++test_accepted;}
 static void weread_reader_position(uint32_t chapter, uint32_t offset){(void)chapter;(void)offset;}
 static int test_resize_step;
 static void weread_reader_close(void){}
@@ -198,9 +213,30 @@ unit += book_source[enum_start:book_source.index("};", enum_start) + 2] + "\n"
 for name in ("tool_rect", "tool_at", "tool_action", "copy_text", "shelf_matches", "compare_books", "sort_shelf", "shelf_reserve", "delete_retry_find", "delete_retry_reserve", "delete_retry_discard", "scan_shelf",
              "pending_find", "pending_reserve", "pending_restore", "pending_discard", "pending_mark_latest", "pending_drop_invalidated", "pending_flush", "save_progress", "retry_progress", "layout_name", "manage_panel", "manage_rect", "batch_rect", "leaves", "selected_count", "clear_selection", "toggle_selection", "select_page", "search_keys", "search_begin", "refresh_search_matches", "search_finish", "search_action", "refresh_capacity", "manage_apply", "manage_action", "batch_apply", "batch_action", "resume_choice", "free_image", "close_image", "open_image", "gesture_event", "on_key", "draw_wrapped_name", "on_enter", "book_on_exit"):
     unit += function(name) + "\n"
+unit += function("cloud_action") + "\n"
 unit += r'''
 int main(void) {
     app_ctx_t book_ctx={0};
+    cloud_action(&book_ctx,800);
+    assert(test_refreshes==1 && test_loads==0);
+    test_chapter_count=3;test_chapter_span=300;
+    test_cloud_state=s_cloud_state=WR_RESUME_AVAILABLE;
+    test_cloud_position=(weread_reader_cloud_t){.txt_offset=670,.update_time=12};
+    cloud_action(&book_ctx,802);
+    assert(s_toolbar && test_loads==0);
+    s_cloud_position.update_time=11;
+    cloud_action(&book_ctx,800);
+    assert(test_loads==0 && test_accepted==0 && s_cloud_position.update_time==12);
+    test_load_ok=false;
+    cloud_action(&book_ctx,800);
+    assert(s_cloud_jump_failed && test_accepted==0);
+    test_load_ok=true;
+    cloud_action(&book_ctx,800);
+    assert(test_loads==2 && test_loaded_chapter==2 && test_loaded_offset==70);
+    assert(test_accepted==1 && !s_cloud_jump_failed && !s_toolbar);
+    cloud_action(&book_ctx,801);
+    assert(test_kept==1 && test_loads==2);
+    test_chapter_count=1;test_chapter_span=1;
     s_view=READING;
     s_toolbar=true;
     for (int i=0;i<BOOK_TOOL_COUNT;++i) {

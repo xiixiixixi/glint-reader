@@ -23,6 +23,7 @@
 #include "read_pico_pmu.h"
 #include "settings.h"
 #include "sleep.h"
+#include "system_update.h"
 #include "ttf_font.h"
 #include "ui_kit.h"
 #include "vcom_setup.h"
@@ -67,14 +68,14 @@ static bool images_match_panel(void) {
 
 void app_main(void) {
     read_pico_handle_t hw;
-    if (read_pico_init(&hw) != ESP_OK) return;
+    if (read_pico_init(&hw) != ESP_OK) { system_update_boot_failed(); return; }
     app_settings_init();
     const bool vcom_ok = resolve_vcom_at_boot();
     pmu_selftest_bind(hw.sensor);
     app_sleep_bind(hw.touch, hw.sensor);
     const bool st_resume = pmu_selftest_boot_resume();
 
-    if (!images_match_panel()) return;
+    if (!images_match_panel()) { system_update_boot_failed(); return; }
 
     EpdiyHighlevelState hl = hw.hl;
     uint8_t* framebuffer = hw.framebuffer;
@@ -89,6 +90,7 @@ void app_main(void) {
     ttf_font_init();
     if (!hw.touch_ready) {
         ESP_LOGE(TAG, "No touch controller, UI cannot run");
+        system_update_boot_failed();
         return;
     }
 
@@ -102,6 +104,8 @@ void app_main(void) {
         .acc = hw.sensor,
         .tp = hw.touch,
         .sensor_ready = hw.sensor_ready,
+        .on_ready = system_update_boot_ok,
+        .before_power_action = system_update_cancel,
         // 自检跑到一半断电的话，重新上电直接回自检页接着跑。
         // Resume the self-test page if a power-cut interrupted it.
         .first_app = st_resume ? app_selftest_page() : app_home_page(),

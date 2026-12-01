@@ -28,6 +28,7 @@ jobs:
           (cd inputs && sha256sum --ignore-missing --check SHA256SUMS.txt)
           curl --fail --location --retry 3 --output inputs/esptool.tgz https://registry.npmjs.org/esptool-js/-/esptool-js-0.7.1.tgz
           python3 tools/build_installer_site.py --tag "$tag" --firmware inputs/Glint-reader.zip --esptool inputs/esptool.tgz --output _site
+          node tools/test_installer_flash.mjs _site
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

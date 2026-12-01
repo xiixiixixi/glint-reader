@@ -125,6 +125,10 @@ static bool s_pending_invalidated;
 static int64_t s_save_retry_ms;
 static unsigned s_store_revision;
 static bool s_scan_pending, s_resume_pending, s_toolbar, s_clear_confirm;
+static bool s_cloud_book, s_cloud_jump_failed;
+static int64_t s_cloud_poll_ms;
+static weread_reader_cloud_t s_cloud_position;
+static weread_resume_state_t s_cloud_state;
 static char s_resume_path[BOOK_STORE_PATH_MAX], s_resume_name[256];
 static char s_open_path[BOOK_STORE_PATH_MAX]; ///< 外部页面点名打开的书。/ A book another page asked to open.
 static bool s_open_skip_present; ///< 点名开书时跳过进页那一次刷屏。/ Skip the entry present when a book is queued to open.
@@ -218,6 +222,45 @@ static EpdRect tool_rect(int i) {
     const int step = UI_BTN_H + UI_GAP;
     const int y = UI_BAR_TOP - BOOK_TOOL_ROWS * step;
     return ui_grid_rect(i % 3, 3, i / 3, y, UI_BTN_H);
+}
+static EpdRect cloud_button(int i) {
+    return ui_row_rect(i, s_cloud_state == WR_RESUME_AVAILABLE ? 2 : 1,
+                       tool_rect(0).y - UI_BTN_H - UI_GAP, UI_BTN_H);
+}
+
+static int cloud_control_at(uint16_t x, uint16_t y, EpdRect *rect) {
+    if (!s_cloud_book) return -1;
+    if (s_toolbar) {
+        int count = s_cloud_state == WR_RESUME_AVAILABLE ? 2 : 1;
+        for (int i = 0; i < count; ++i) {
+            *rect = cloud_button(i);
+            if (ui_rect_hit(*rect, x, y)) return 800 + i;
+        }
+    } else if (s_cloud_state == WR_RESUME_AVAILABLE) {
+        *rect = reader_footer();
+        rect->y += 34;
+        rect->height -= 34;
+        if (ui_rect_hit(*rect, x, y)) return 802;
+    }
+    return -1;
+}
+
+static void cloud_label(char *out, size_t cap) {
+    if (s_cloud_jump_failed) snprintf(out, cap, "未能打开云端位置");
+    else if (s_cloud_state == WR_RESUME_AVAILABLE)
+        snprintf(out, cap, "其他设备读到 %u%%", (unsigned)(s_cloud_position.percent_x100 / 100));
+    else {
+        const char *label = "微信读书进度";
+        switch (s_cloud_state) {
+        case WR_RESUME_LOADING: label = "正在核对云端位置"; break;
+        case WR_RESUME_OFFLINE: label = "云端暂不可用"; break;
+        case WR_RESUME_SAME: label = "已核对阅读位置"; break;
+        case WR_RESUME_LOCAL_NEWER: label = "本机阅读位置较新"; break;
+        case WR_RESUME_UNMAPPED: label = "此云端位置暂无法定位"; break;
+        default: break;
+        }
+        snprintf(out, cap, "%s", label);
+    }
 }
 static int tool_at(uint16_t x, uint16_t y, EpdRect* rect) {
     for (int i = 0; i < BOOK_TOOL_COUNT; ++i) {
@@ -599,27 +642,43 @@ static void draw_reader(uint8_t* fb, size_t page) {
     copy_text(name, sizeof(name), s_save_failed ? "进度未保存，稍后重试" : s_title);
     fit_text(name, UI_PX_CAPTION, reader_footer().width - ttf_text_width_px(UI_PX_CAPTION, suffix));
     snprintf(line, sizeof(line), "%s%s", name, suffix);
+    if (s_cloud_book && s_cloud_state == WR_RESUME_AVAILABLE && !s_toolbar) {
+        snprintf(line, sizeof(line), "云端 %u%% · 点此续读",
+                 (unsigned)(s_cloud_position.percent_x100 / 100));
+    }
     ui_text(fb, track.x, track.y + 36, UI_PX_CAPTION, line, EPD_DRAW_ALIGN_LEFT, false);
     if (s_toolbar) {
-        const int panel_y = tool_rect(BOOK_TOOL_TOC).y - 110;
+        const int panel_y = s_cloud_book ? cloud_button(0).y - 58 : tool_rect(BOOK_TOOL_TOC).y - 110;
         EpdRect panel = {UI_MARGIN - 8, panel_y, ui_content_width() + 16, UI_BAR_TOP - panel_y};
         ui_clear_rect_fast(fb, (EpdRect){panel.x, panel.y - 24, panel.width, panel.height + 24});
         epd_fill_rect((EpdRect){panel.x, panel.y - 16, panel.width, 8}, UI_GRAY_LIGHT, fb);
         ui_hairline(fb, panel.y - 8, panel.x, panel.width, UI_GRAY_BLACK);
-        ui_text(fb, UI_MARGIN, panel.y + 8, UI_PX_CAPTION,
-                "左右键翻页 · 中键工具",
-                EPD_DRAW_ALIGN_LEFT, false);
-        ui_text(fb, UI_MARGIN, panel.y + 40, UI_PX_CAPTION,
-                "左右点按/滑动 · 正文长按目录", EPD_DRAW_ALIGN_LEFT, false);
-        ui_text(fb, UI_MARGIN, panel.y + 72, UI_PX_CAPTION,
-                "中键长按回首页", EPD_DRAW_ALIGN_LEFT, false);
-        EpdRect size_box = {ui_content_right() - 180, panel.y + 8, 180, 84};
-        ui_draw_round_rect(fb, size_box, UI_CHIP_RADIUS, UI_GRAY_BLACK);
-        char size_hint[32];
-        const int box_right = size_box.x + size_box.width - UI_PAD;
-        ui_text(fb, box_right, size_box.y + 8, UI_PX_CAPTION, "当前字号", EPD_DRAW_ALIGN_RIGHT, false);
-        snprintf(size_hint, sizeof(size_hint), "%d", s_px);
-        ui_text(fb, box_right, size_box.y + 44, UI_PX_CAPTION, size_hint, EPD_DRAW_ALIGN_RIGHT, false);
+        if (s_cloud_book) {
+            char label[80];
+            cloud_label(label, sizeof(label));
+            ui_text(fb, UI_MARGIN, panel.y + 8, UI_PX_CAPTION, label, EPD_DRAW_ALIGN_LEFT, false);
+            if (s_cloud_state == WR_RESUME_AVAILABLE) {
+                draw_control(fb, cloud_button(0), "继续云端位置", 800);
+                draw_control(fb, cloud_button(1), "保留本页", 801);
+            } else {
+                draw_control(fb, cloud_button(0), "立即同步", 800);
+            }
+        } else {
+            ui_text(fb, UI_MARGIN, panel.y + 8, UI_PX_CAPTION,
+                    "左右键翻页 · 中键工具",
+                    EPD_DRAW_ALIGN_LEFT, false);
+            ui_text(fb, UI_MARGIN, panel.y + 40, UI_PX_CAPTION,
+                    "左右点按/滑动 · 正文长按目录", EPD_DRAW_ALIGN_LEFT, false);
+            ui_text(fb, UI_MARGIN, panel.y + 72, UI_PX_CAPTION,
+                    "中键长按回首页", EPD_DRAW_ALIGN_LEFT, false);
+            EpdRect size_box = {ui_content_right() - 180, panel.y + 8, 180, 84};
+            ui_draw_round_rect(fb, size_box, UI_CHIP_RADIUS, UI_GRAY_BLACK);
+            char size_hint[32];
+            const int box_right = size_box.x + size_box.width - UI_PAD;
+            ui_text(fb, box_right, size_box.y + 8, UI_PX_CAPTION, "当前字号", EPD_DRAW_ALIGN_RIGHT, false);
+            snprintf(size_hint, sizeof(size_hint), "%d", s_px);
+            ui_text(fb, box_right, size_box.y + 44, UI_PX_CAPTION, size_hint, EPD_DRAW_ALIGN_RIGHT, false);
+        }
         const char* labels[BOOK_TOOL_COUNT] = {
             [BOOK_TOOL_TOC] = "目录", [BOOK_TOOL_SIZE_DOWN] = "字号 −", [BOOK_TOOL_SIZE_UP] = "字号 +",
             [BOOK_TOOL_SHAKE] = s_shake_enabled ? "晃动 开*" : "晃动 关*",
@@ -993,7 +1052,10 @@ static bool open_book(app_ctx_t* ctx, const char* path) {
     s_turns = s_unsaved = 0;
     s_size_settle_ms = 0;
     pending_mark_latest(s_path);
-    weread_reader_open(s_path, s_file_size);
+    s_cloud_book = weread_reader_open(s_path, s_file_size);
+    s_cloud_jump_failed = false;
+    s_cloud_poll_ms = ctx->now_ms;
+    s_cloud_state = s_cloud_book ? weread_reader_cloud(&s_cloud_position) : WR_RESUME_NONE;
     save_progress();
     ESP_LOGI(TAG, "opened kind=%d chapters=%u pages=%u px=%d source=%lld chapter=%lld ms", book_kind(), (unsigned)book_chapter_count(), (unsigned)book_layout_page_count(), s_px,
              (long long)source_ms, (long long)((esp_timer_get_time() - open_started) / 1000 - source_ms));
@@ -1400,6 +1462,43 @@ static app_redraw_t tool_action(app_ctx_t* ctx, int tool) {
     }
 }
 
+static app_redraw_t cloud_action(app_ctx_t* ctx, int control) {
+    if (control == 802) {
+        s_toolbar = true;
+    } else if (s_cloud_state != WR_RESUME_AVAILABLE) {
+        weread_reader_sync_refresh();
+        s_cloud_jump_failed = false;
+    } else if (control == 801) {
+        weread_reader_keep_local();
+        s_cloud_jump_failed = false;
+        s_toolbar = false;
+    } else {
+        weread_reader_cloud_t current = {0};
+        if (weread_reader_cloud(&current) != WR_RESUME_AVAILABLE ||
+            current.update_time != s_cloud_position.update_time || current.txt_offset != s_cloud_position.txt_offset) {
+            s_cloud_state = weread_reader_cloud(&s_cloud_position);
+            invalidate_prep();
+            return APP_REDRAW_PAGE;
+        }
+        uint32_t target = s_cloud_position.txt_offset;
+        size_t chapter = 0;
+        while (chapter + 1 < book_chapter_count() && book_chapter_byte_offset(chapter + 1) <= target)
+            ++chapter;
+        if (target > book_total_bytes() ||
+            !load_chapter(ctx, chapter, target - book_chapter_byte_offset(chapter), false)) {
+            s_cloud_jump_failed = true;
+            return APP_REDRAW_PAGE;
+        }
+        weread_reader_accept_cloud();
+        save_progress();
+        s_cloud_jump_failed = false;
+        s_toolbar = false;
+    }
+    s_cloud_state = weread_reader_cloud(&s_cloud_position);
+    invalidate_prep();
+    return APP_REDRAW_PAGE;
+}
+
 static app_redraw_t action_at(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     if (s_resume_path[0]) {
         for (int i = 0; i < 2; ++i) if (ui_rect_hit(ui_row_rect(i, 2, 620, UI_BTN_H), x, y)) {
@@ -1419,6 +1518,9 @@ static app_redraw_t action_at(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     if (s_view == BULK) { app_redraw_t result = batch_action(ctx, x, y); if (result != APP_REDRAW_NONE) return result; }
     if (s_view == READING) {
         if (s_image_open) return close_image();
+        EpdRect cloud_rect;
+        int cloud_control = cloud_control_at(x, y, &cloud_rect);
+        if (cloud_control >= 0) return cloud_action(ctx, cloud_control);
         if (ui_rect_hit(reader_back_rect(), x, y)) return close_reader(ctx);
         if (ui_rect_hit(reader_battery_rect(), x, y)) return APP_REDRAW_NONE;
         if (ttf_font_is_builtin() && y < 140) { goto_font(ctx); return APP_REDRAW_NONE; }
@@ -1621,6 +1723,8 @@ static int control_at(app_ctx_t* ctx, uint16_t x, uint16_t y, EpdRect* rect) {
         return -1;
     }
     if (s_view == READING) {
+        int cloud_control = cloud_control_at(x, y, rect);
+        if (cloud_control >= 0) return cloud_control;
         *rect = reader_back_rect();
         if (ui_rect_hit(*rect, x, y)) return 103;
         if (s_toolbar) {
@@ -1762,8 +1866,37 @@ static app_redraw_t on_key_long(app_ctx_t* ctx, int key) {
     return APP_REDRAW_NONE;
 }
 static app_redraw_t on_tick(app_ctx_t* ctx) {
-    weread_reader_tick(ctx->now_ms, s_view == READING && s_text != NULL);
+    weread_reader_tick(ctx->now_ms, s_view == READING && s_text != NULL && !s_toolbar);
     if (ctx->consumed) return APP_REDRAW_NONE;
+    if (s_view == READING && s_cloud_book && !s_image_open && s_pressed_control < 0 &&
+        !(ctx->touch && ctx->touch->touched) &&
+        ctx->now_ms - s_cloud_poll_ms >= 750) {
+        s_cloud_poll_ms = ctx->now_ms;
+        weread_reader_cloud_t next = {0};
+        weread_resume_state_t state = weread_reader_cloud(&next);
+        if (state == WR_RESUME_AVAILABLE) {
+            uint64_t start = book_chapter_byte_offset(s_chapter);
+            uint64_t page_begin = start + book_layout_page_start_offset(s_page);
+            uint64_t page_end = start + book_layout_page_start_offset(s_page + 1);
+            if (next.txt_offset >= page_begin && next.txt_offset < page_end) {
+                // 页内对齐云端精确位置，无须改动屏上的正文。/ Keep the cloud anchor if its text is already on this page.
+                weread_reader_accept_cloud();
+                save_progress();
+                state = weread_reader_cloud(&next);
+            }
+        }
+        if (s_cloud_state != state || s_cloud_position.txt_offset != next.txt_offset ||
+            s_cloud_position.percent_x100 != next.percent_x100) {
+            bool visible = s_toolbar || state == WR_RESUME_AVAILABLE || s_cloud_state == WR_RESUME_AVAILABLE;
+            lock_draw();
+            invalidate_prep();
+            s_cloud_state = state;
+            s_cloud_position = next;
+            s_cloud_jump_failed = false;
+            unlock_draw();
+            if (visible) return APP_REDRAW_PAGE;
+        }
+    }
     if (s_save_failed && ctx->now_ms - s_save_retry_ms >= 15000) {
         s_save_retry_ms = ctx->now_ms;
         bool failed = s_save_failed;

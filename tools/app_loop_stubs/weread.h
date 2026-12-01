@@ -7,6 +7,7 @@
 #define WR_UPLOAD_WAIT_MS 8000
 
 bool weread_net_is_up(void);
+void weread_sync_pump(void);
 void weread_wait_upload(uint32_t ms);
 bool weread_prepare_standby(void);
 void weread_resume_standby(void);

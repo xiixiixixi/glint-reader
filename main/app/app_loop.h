@@ -23,6 +23,10 @@ typedef struct {
     bool sensor_ready;
     /// 开机停在哪一页。断电续跑自检时是自检页，平时是概览页。/ First page: self-test when resuming a power-cut run, otherwise overview.
     const app_desc_t* first_app;
+    /// 首屏绘制后确认启动。/ Confirm startup once the first frame is drawn.
+    void (*on_ready)(void);
+    /// 电源操作优先于可中断的后台检查。/ Interrupt optional background checks before standby or power-off.
+    void (*before_power_action)(void);
 } app_loop_config_t;
 
 /// 不返回。/ Does not return.

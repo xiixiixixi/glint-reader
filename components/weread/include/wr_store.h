@@ -78,6 +78,8 @@ bool wr_index_position(const wr_index_t* idx, uint64_t file_offset, FILE* txt, w
 /// 微信读书位置 → TXT 字节偏移，用于从云端进度或上次位置开始。
 /// WeRead position to TXT byte offset, for resuming from cloud progress or a saved position.
 uint64_t wr_index_offset_for(const wr_index_t* idx, uint64_t chapter_uid, uint32_t chapter_offset);
+/// 按卡内正文精确换算，保留 Unicode 字符边界。/ Resolve a cloud anchor against the actual UTF-8 body.
+bool wr_index_text_offset(const wr_index_t* idx, uint64_t uid, uint32_t units, uint64_t* out);
 
 /* ---- 下载写入 / Download writer ---- */
 
@@ -106,6 +108,14 @@ void wr_book_writer_abort(wr_book_writer_t* writer);
 
 /* ---- 待上传记录 / Pending reports ---- */
 
+typedef struct {
+    uint64_t uid;
+    uint32_t offset;
+    uint32_t updated;
+} wr_remote_key_t;
+wr_remote_key_t wr_remote_key(const wr_cloud_progress_t* cloud);
+bool wr_remote_key_matches(wr_remote_key_t key, wr_remote_key_t other);
+
 #define WR_PENDING_SLOTS 12
 
 typedef struct {
@@ -120,12 +130,18 @@ typedef struct {
     uint32_t seconds; ///< 尚未领取上传的阅读秒数。/ Reading seconds not yet claimed for upload.
     uint32_t inflight; ///< 已领取、正在上传的秒数。/ Seconds claimed for upload.
     uint32_t updated_s; ///< 最近一次更新的 Unix 秒。/ Unix seconds of the last update.
+    wr_remote_key_t rejected_remote;
     bool in_use;
     bool position_dirty; ///< 位置已变但尚未上报。/ The position changed and is not reported yet.
 } wr_pending_t;
 
+/// 遇到较新或时间先后不明的云端进度时保留其位置。/ Preserve the remote position if it is newer or its order is uncertain.
+bool wr_progress_protect_remote(const wr_pending_t* local, const wr_cloud_progress_t* cloud);
+
 typedef struct {
-    wr_pending_t slots[WR_PENDING_SLOTS];
+    wr_pending_t slots[WR_PENDING_SLOTS]; ///< 常见队列无需堆分配。/ Small queues need no heap.
+    wr_pending_t* extra;
+    int extra_count;
     char path[WR_PATH_MAX];
     uint64_t confirmed_seconds;
     uint64_t unconfirmed_seconds;
@@ -133,7 +149,12 @@ typedef struct {
 } wr_pending_store_t;
 
 /// 载入待上传表；文件不存在时为空表。/ Load pending reports; a missing file gives an empty table.
+/// 用首次升级时已登录的账号认领旧表，其它账号各用独立队列。/ Isolate queues and bind a legacy file to the account present at upgrade.
+bool wr_pending_account_path(const char* dir, const char* initial_tag, const char* active_tag, char path[WR_PATH_MAX]);
 wr_err_t wr_pending_load(wr_pending_store_t* store, const char* path);
+/// 丢弃队列或再次载入之前释放扩展记录。/ Release extra entries before discarding or reloading a queue.
+void wr_pending_free(wr_pending_store_t* store);
+int wr_pending_capacity(const wr_pending_store_t* store);
 /// 落盘（临时文件后改名）。/ Save (temp file, then rename).
 wr_err_t wr_pending_save(wr_pending_store_t* store);
 /// 记一次阅读：按 bookId 找槽位，累加秒数，必要时更新位置，然后落盘。
@@ -142,9 +163,14 @@ wr_err_t wr_pending_update(
     wr_pending_store_t* store, const wr_position_t* position, const char* book_id, const char* book_title,
     const char* psvts, uint32_t add_seconds, bool position_changed, uint32_t now_s
 );
+wr_err_t wr_pending_update_choice(
+    wr_pending_store_t* store, const wr_position_t* position, const char* book_id, const char* book_title,
+    const char* psvts, uint32_t seconds, bool moved, uint32_t updated, wr_remote_key_t rejected
+);
 /// 把 seconds 转入 inflight（领取为“正在上传”），然后落盘；上传结果未知时不再重传。
 /// Move seconds into inflight (claimed for upload) and save; an unknown outcome is never re-sent.
 wr_err_t wr_pending_claim(wr_pending_store_t* store);
+wr_err_t wr_pending_claim_chunk(wr_pending_store_t* store, int slot, const char* book_id, uint32_t seconds);
 /// 在内存中按领取快照结算；seconds_consumed 包含已确认和不可安全重发的秒数。
 /// Settle in memory against the claim; seconds_consumed includes confirmed seconds and unsafe replays.
 wr_err_t wr_pending_settle(wr_pending_store_t* store, int index, const wr_pending_t* claimed,

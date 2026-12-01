@@ -430,6 +430,7 @@ static const cJSON* progress_object(const cJSON* node, const char* book_id) {
             if (cJSON_IsNumber(progress) && progress->valuedouble >= 0 && progress->valuedouble <= 100 &&
                 (!cJSON_IsString(id) || (id->valuestring && strcmp(id->valuestring, book_id) == 0)))
                 return item;
+            if (cJSON_IsString(id) && strcmp(id->valuestring, book_id)) continue;
             const cJSON* found = progress_object(item->child, book_id);
             if (found) return found;
         } else if (cJSON_IsArray(item)) {
@@ -446,7 +447,16 @@ bool wr_parse_cloud_progress(const char* body, size_t len, const char* book_id, 
     cJSON* json = cJSON_ParseWithLength(body, len);
     if (!json) return false;
     const cJSON* item = progress_object(json, book_id);
-    bool ok = item != NULL;
+    // 服务器可以明确返回空更新或标为从未阅读的书。坏响应不能当作允许覆盖云位置。
+    // Only recognized empty-progress responses mean a fresh book; malformed data must not authorize an upload.
+    const cJSON* rows = cJSON_GetObjectItemCaseSensitive(json, "updated");
+    const cJSON* book = cJSON_GetObjectItemCaseSensitive(json, "book");
+    const cJSON* id = cJSON_GetObjectItemCaseSensitive(json, "bookId");
+    double started;
+    bool empty = (cJSON_IsArray(rows) && cJSON_GetArraySize(rows) == 0) ||
+                 (cJSON_IsString(id) && !strcmp(id->valuestring, book_id) &&
+                  number_field(book, "isStartReading", &started) && started == 0);
+    bool ok = item != NULL || (empty && !cJSON_GetObjectItemCaseSensitive(json, "errCode"));
     if (item) {
         double percent = cJSON_GetObjectItemCaseSensitive(item, "progress")->valuedouble;
         out->percent_x100 = (uint32_t)(percent * 100 + 0.5);
@@ -456,8 +466,16 @@ bool wr_parse_cloud_progress(const char* body, size_t len, const char* book_id, 
             out->chapter_offset = (uint32_t)offset;
             out->has_chapter_offset = out->chapter_offset == offset;
         }
-        const cJSON* updated = cJSON_GetObjectItemCaseSensitive(item, "updateTime");
-        if (cJSON_IsNumber(updated) && updated->valuedouble >= 0) out->update_time = (uint32_t)updated->valuedouble;
+        double idx;
+        if (number_field(item, "chapterIdx", &idx) && idx >= 0 && idx <= UINT32_MAX && floor(idx) == idx) {
+            out->chapter_idx = (uint32_t)idx;
+            out->has_chapter_idx = true;
+        }
+        double stamp;
+        if (number_field(item, "updateTime", &stamp) && stamp >= 0) {
+            if (stamp >= 1000000000000.0) stamp /= 1000.0;
+            if (stamp <= UINT32_MAX) out->update_time = (uint32_t)stamp;
+        }
     }
     cJSON_Delete(json);
     return ok;

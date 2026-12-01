@@ -18,6 +18,8 @@ set(main_requires
     esp_driver_gpio
     esp_driver_usb_serial_jtag
     esp_app_format
+    app_update
+    espressif__cjson
     esp_http_client
     mbedtls
 )
@@ -61,6 +63,9 @@ idf_component_register(
         "apps/app_pmu.c"
         "apps/app_sd.c"
         "apps/app_font_pick.c"
+        "apps/app_update.c"
+        "update/update_manifest.c"
+        "update/system_update.c"
         "apps/app_sleep.c"
         "apps/app_selftest.c"
         "apps/app_key.c"
@@ -70,7 +75,7 @@ idf_component_register(
         "factory/pmu_selftest.c"
         "factory/vcom_setup.c"
     REQUIRES ${main_requires}
-    INCLUDE_DIRS "." "app" "apps" "font" "ui" "factory" "book"
+    INCLUDE_DIRS "." "app" "apps" "font" "ui" "factory" "book" "update"
     EMBED_FILES
         "assets/lock_4bpp.bin"
         "assets/loading_4bpp.bin"

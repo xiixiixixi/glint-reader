@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "app_registry.h"
+#include "update/system_update.h"
 #include "ui_battery.h"
 #include "ui_gesture.h"
 #include "ui_kit.h"
@@ -47,6 +48,7 @@ typedef struct {
     char pending[DURATION_CAP];
     char unconfirmed[DURATION_CAP];
     const char* sync_status;
+    char new_version[32];
 } home_snapshot_t;
 
 static home_snapshot_t s_snapshot = {.sync_status = ""};
@@ -88,6 +90,7 @@ static void format_duration(char value[DURATION_CAP], uint64_t seconds, const ch
 
 static const char* sync_status(const weread_sync_stats_t* sync) {
     if (sync->uploading) return "上传中";
+    if (sync->pending_position && sync->pending_seconds) return "位置和时长待传";
     if (sync->pending_position) return "进度待上传";
     if (sync->pending_seconds) return "时长待上传";
     if (sync->unconfirmed_seconds) return "回执不明";
@@ -135,12 +138,15 @@ static bool refresh_stats(app_ctx_t* ctx) {
         next.sync_status = "状态未知";
     }
     format_cloud_today(next.cloud_today);
+    system_update_auto_check();
+    system_update_available(next.new_version);
 
     const bool changed = strcmp(next.cloud_today, s_snapshot.cloud_today) != 0
         || strcmp(next.confirmed, s_snapshot.confirmed) != 0
         || strcmp(next.pending, s_snapshot.pending) != 0
         || strcmp(next.unconfirmed, s_snapshot.unconfirmed) != 0
-        || strcmp(next.sync_status, s_snapshot.sync_status) != 0;
+        || strcmp(next.sync_status, s_snapshot.sync_status) != 0
+        || strcmp(next.new_version, s_snapshot.new_version) != 0;
     s_snapshot = next;
     return changed;
 }
@@ -199,6 +205,12 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
         const EpdRect rect = action_rect(i);
         const int center_y = rect.y + rect.height / 2;
         ui_text_vc(fb, rect.x + 8, center_y, UI_PX_BODY, s_actions[i].label, EPD_DRAW_ALIGN_LEFT, false);
+        if (s_actions[i].page == app_settings_page && s_snapshot.new_version[0]) {
+            char notice[64];
+            snprintf(notice, sizeof(notice), "新版本 %s", s_snapshot.new_version);
+            ui_text_vc(fb, rect.x + rect.width - CARD_PAD - 28, center_y, UI_PX_CAPTION,
+                       notice, EPD_DRAW_ALIGN_RIGHT, false);
+        }
         draw_arrow(fb, rect.x + rect.width - CARD_PAD, center_y);
         if (i + 1 < sizeof(s_actions) / sizeof(s_actions[0])) {
             epd_fill_rect((EpdRect){rect.x, rect.y + rect.height - 1, rect.width, 1}, RULE_GRAY, fb);
@@ -223,7 +235,9 @@ static app_redraw_t on_gesture(app_ctx_t* ctx, const ui_gesture_event_t* event) 
     for (size_t i = 0; i < sizeof(s_actions) / sizeof(s_actions[0]); ++i) {
         const EpdRect rect = action_rect(i);
         if (ui_rect_hit(rect, event->x0, event->y0) && ui_rect_hit(rect, event->x, event->y)) {
-            ctx->request_app = s_actions[i].page();
+            ctx->request_app = s_actions[i].page == app_settings_page && s_snapshot.new_version[0]
+                && event->x0 > rect.x + rect.width / 2 && event->x > rect.x + rect.width / 2
+                ? app_update_page() : s_actions[i].page();
             break;
         }
     }

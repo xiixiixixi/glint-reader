@@ -260,8 +260,10 @@ void app_loop_run(const app_loop_config_t* config) {
     // First frame must be full GC16: fb still holds the splash; DU cannot cover it.
     app_present(&ctx, current, APP_REDRAW_FULL);
     ESP_LOGI(TAG, "UI ready on %s", current->title);
+    if (config->on_ready) config->on_ready();
 
     while (true) {
+        weread_sync_pump();
         cst836u_touch_t touch = { 0 };
         esp_err_t err = cst836u_read(config->tp, &touch);
         if (err != ESP_OK) {
@@ -409,6 +411,7 @@ void app_loop_run(const app_loop_config_t* config) {
             present_page(&ctx, current, &gesture, redraw);
         }
         if (ctx.request_power != APP_POWER_NONE && !current->holds_pmu) {
+            if (config->before_power_action) config->before_power_action();
             perform_power_action(
                 &ctx, current, &gesture, &held_key, &media_mounted, &media_invalidated,
                 &last_media_poll_ms, ctx.request_power

@@ -103,7 +103,7 @@ static void flash_task(void* param) {
 // 在内部栈上运行 fn(arg) 并等待结束；任务建不起来（内部内存不足）时返回 false，什么也不做。
 // Run fn(arg) on an internal stack and wait for it; returns false without running anything
 // if the task cannot be created (internal memory exhausted).
-static bool weread_net_run_on_flash_stack(void (*fn)(void*), void* arg) {
+bool weread_net_run_on_flash_stack(void (*fn)(void*), void* arg) {
     flash_job_t job = {.fn = fn, .arg = arg, .done = xSemaphoreCreateBinary()};
     if (!job.done) return false;
     // xTaskCreate 的任务栈总是从内部内存分配。/ xTaskCreate always allocates the stack internally.

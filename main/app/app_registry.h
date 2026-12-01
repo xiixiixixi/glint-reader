@@ -24,6 +24,7 @@ const app_desc_t* app_weread_page(void);
 const app_desc_t* app_book_page(void);
 const app_desc_t* app_transfer_page(void);
 const app_desc_t* app_settings_page(void);
+const app_desc_t* app_update_page(void);
 /// 设置里的工具也可由提示和开机自检直接打开。/ Prompts and boot self-test can also open tools directly.
 const app_desc_t* app_font_pick_page(void);
 const app_desc_t* app_sleep_page(void);

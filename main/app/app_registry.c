@@ -9,6 +9,7 @@
 
 extern const app_desc_t app_launcher;
 extern const app_desc_t app_settings_home;
+extern const app_desc_t app_update;
 extern const app_desc_t app_home;
 extern const app_desc_t app_sleep;
 extern const app_desc_t app_sd;
@@ -36,6 +37,10 @@ const app_desc_t* app_transfer_page(void) {
 
 const app_desc_t* app_settings_page(void) {
     return &app_settings_home;
+}
+
+const app_desc_t* app_update_page(void) {
+    return &app_update;
 }
 
 const app_desc_t* app_font_pick_page(void) {

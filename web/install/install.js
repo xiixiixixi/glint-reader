@@ -27,19 +27,29 @@ async function readFirmware() {
   const version = button.dataset.version;
   const manifest = await (await fetchFile(`./firmware/${version}/manifest.json`)).json();
   if (manifest.version !== version || manifest.chipFamily !== "ESP32-S3") throw new Error("Version mismatch");
-  // 只允许写入引导程序、分区表和应用。/ Only write the bootloader, partition table and application.
-  const spans = [[0, 0x8000], [0x8000, 0x9000], [0x10000, 0x410000]];
+  const spans = [[0, 0x8000, "bootloader.bin"], [0x8000, 0x9000, "partition-table.bin"],
+                 [0x10000, 0x410000, "Read_Pico.bin"]];
+  // 网页重装从首个系统分区启动，清除可能选中另一个系统的两份记录。
+  // A web reinstall boots the first slot. Reset both copies of the previous slot selection.
+  if (manifest.layout === "ota-v1") spans.push([0xd10000, 0xd12000, "ota_data_initial.bin"]);
+  else if (!["v0.1.0", "v0.2.0", "v0.2.1"].includes(version) ||
+           (manifest.layout !== undefined && manifest.layout !== "factory")) throw new Error("Unknown layout");
   if (manifest.parts?.length !== spans.length) throw new Error("Incomplete flash layout");
   return Promise.all(manifest.parts.map(async (part, index) => {
-    const [start, end] = spans[index];
+    const [start, end, basename] = spans[index];
     if (part.offset !== start || !Number.isSafeInteger(part.size) || part.size <= 0 ||
-        part.size % 4 !== 0 || start + part.size > end || !/^[a-f0-9]{32}$/.test(part.md5)) {
+        part.size % 4 !== 0 || start + part.size > end || !/^[a-f0-9]{32}$/.test(part.md5) ||
+        part.path !== `firmware/${version}/${basename}`) {
       throw new Error("Unexpected flash layout");
     }
     const data = new Uint8Array(await (await fetchFile(part.path)).arrayBuffer());
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
     const hex = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
     if (hex !== part.sha256 || data.length !== part.size) throw new Error("Invalid firmware");
+    if (basename === "ota_data_initial.bin" &&
+        (data.length !== end - start || !data.every((byte) => byte === 0xff))) {
+      throw new Error("Invalid boot selection");
+    }
     return { ...part, data, address: part.offset };
   }));
 }

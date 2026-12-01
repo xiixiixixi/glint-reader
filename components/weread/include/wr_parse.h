@@ -59,6 +59,8 @@ typedef struct {
     uint32_t chapter_offset;
     uint32_t update_time;
     bool has_chapter_offset;
+    bool has_chapter_idx;
+    uint32_t chapter_idx;
 } wr_cloud_progress_t;
 
 /// 从 getProgress 的响应里找出这本书的云端进度；没找到返回 false。

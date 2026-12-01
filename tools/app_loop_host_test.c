@@ -56,6 +56,7 @@ enum EpdDrawError update_display_white(EpdiyHighlevelState*h) {(void)h;return 0;
 bool display_take_white_exit(void) {return false;}
 void display_set_bulk_io(bool enabled) {(void)enabled;}
 bool weread_net_is_up(void) {return false;}
+void weread_sync_pump(void) {}
 void weread_wait_upload(uint32_t ms) {assert(ms == WR_UPLOAD_WAIT_MS);upload_waits++;}
 bool weread_prepare_standby(void) {standby_prepares++;lock_due=false;return !network_busy;}
 void weread_resume_standby(void) {standby_resumes++;}

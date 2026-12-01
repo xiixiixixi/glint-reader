@@ -20,6 +20,7 @@ static const struct {
     {"字体", app_font_pick_page},
     {"休眠与关机", app_sleep_page},
     {"存储卡", app_storage_page},
+    {"系统更新", app_update_page},
     {"设备信息", app_device_info_page},
     {"设备自检", app_selftest_page},
 };

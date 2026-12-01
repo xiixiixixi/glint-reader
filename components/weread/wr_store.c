@@ -8,6 +8,7 @@
  */
 
 #include "wr_store.h"
+#include "wr_mem.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -257,6 +258,47 @@ static uint64_t chapter_end(const wr_index_t* idx, uint32_t k) {
     return next > idx->entries[k].txt_offset ? next : idx->entries[k].txt_offset + 1;
 }
 
+// 每章第一行是小纸添加的标题；从正文按完整字符同时换算文件字节和微信读书位置。
+// Skip the generated heading and count full UTF-8 scalars in both file bytes and UTF-16 units.
+static bool chapter_anchor(FILE* txt, uint64_t start, uint64_t end, uint64_t byte_limit,
+                           uint32_t unit_limit, uint64_t* byte_out, uint32_t* unit_out) {
+    if (fseeko(txt, (off_t)start, SEEK_SET) != 0 || start >= end) return false;
+    char buf[1024];
+    uint64_t pos = start;
+    uint32_t units = 0;
+    size_t carry = 0;
+    bool heading = true;
+    while (pos < end) {
+        const size_t want = end - pos < sizeof(buf) ? (size_t)(end - pos) : sizeof(buf);
+        if (fread(buf + carry, 1, want - carry, txt) != want - carry) return false;
+        size_t at = 0;
+        if (heading) {
+            const char* newline = memchr(buf, '\n', want);
+            at = newline ? (size_t)(newline - buf) + 1 : want;
+            heading = !newline;
+        }
+        while (at < want) {
+            if (want - at < 4 && pos + want < end) break;
+            uint32_t cp = 0;
+            size_t width = wr_utf8_next(buf + at, want - at, &cp);
+            unsigned add = cp > 0xffff ? 2 : 1;
+            if (pos + at + width > byte_limit || add > unit_limit - units) {
+                *byte_out = pos + at;
+                *unit_out = units;
+                return true;
+            }
+            units += add;
+            at += width;
+        }
+        pos += at;
+        carry = want - at;
+        if (carry) memmove(buf, buf + at, carry);
+    }
+    *byte_out = end - 1;
+    *unit_out = units;
+    return !heading && (unit_limit == UINT32_MAX || units >= unit_limit);
+}
+
 bool wr_index_position(const wr_index_t* idx, uint64_t file_offset, FILE* txt, wr_position_t* out) {
     if (!idx || !idx->count || !out) return false;
     memset(out, 0, sizeof(*out));
@@ -268,6 +310,12 @@ bool wr_index_position(const wr_index_t* idx, uint64_t file_offset, FILE* txt, w
     out->chapter_idx = e->chapter_idx;
     out->chapter_uid = e->chapter_uid;
     out->chapter_offset = (uint32_t)((uint64_t)e->native_len * within / span);
+    if (txt && within && e->native_len) {
+        uint64_t boundary;
+        uint32_t units;
+        if (!chapter_anchor(txt, start, end, start + within, UINT32_MAX, &boundary, &units)) return false;
+        out->chapter_offset = units < e->native_len ? units : e->native_len;
+    }
     if (idx->word_total) {
         uint64_t before = 0;
         for (uint32_t i = 0; i < k; ++i) before += idx->entries[i].words;
@@ -330,6 +378,27 @@ uint64_t wr_index_offset_for(const wr_index_t* idx, uint64_t chapter_uid, uint32
                           ? (uint64_t)chapter_offset * span / idx->entries[k].native_len : 0;
     if (within >= span) within = span - 1;
     return idx->entries[k].txt_offset + within;
+}
+
+bool wr_index_text_offset(const wr_index_t* idx, uint64_t uid, uint32_t units, uint64_t* out) {
+    if (!idx || !out) return false;
+    for (uint32_t k = 0; k < idx->count; ++k) {
+        const wr_index_entry_t* entry = &idx->entries[k];
+        if (entry->chapter_uid != uid) continue;
+        if (units > entry->native_len) return false;
+        if (!units) {
+            *out = entry->txt_offset;
+            return true;
+        }
+        FILE* txt = fopen(idx->txt_path, "rb");
+        if (!txt) return false;
+        uint32_t consumed;
+        bool ok = chapter_anchor(txt, entry->txt_offset, chapter_end(idx, k), UINT64_MAX,
+                                 units, out, &consumed);
+        fclose(txt);
+        return ok;
+    }
+    return false;
 }
 
 /* ---- 下载写入 / Download writer ---- */
@@ -657,6 +726,53 @@ static bool commit_pending(const char* temp, const char* path) {
     return true;
 }
 
+enum { WR_PENDING_MAX = 4096 };
+
+void wr_pending_free(wr_pending_store_t* store) {
+    free(store->extra);
+    store->extra = NULL;
+    store->extra_count = 0;
+}
+
+int wr_pending_capacity(const wr_pending_store_t* store) {
+    return WR_PENDING_SLOTS + store->extra_count;
+}
+
+static wr_pending_t* mutable_slot(wr_pending_store_t* store, int i) {
+    return i < WR_PENDING_SLOTS ? &store->slots[i] : &store->extra[i - WR_PENDING_SLOTS];
+}
+
+bool wr_pending_account_path(const char* dir, const char* initial_tag, const char* active_tag, char path[WR_PATH_MAX]) {
+    if (!dir || !initial_tag || !active_tag || !path) return false;
+    if ((*initial_tag && (strlen(initial_tag) != 32 || !wr_is_hex(initial_tag, 32))) ||
+        (*active_tag && (strlen(active_tag) != 32 || !wr_is_hex(active_tag, 32)))) return false;
+    char owner[WR_PATH_MAX], name[34] = {0};
+    if (snprintf(owner, sizeof(owner), "%s/pending.owner", dir) >= (int)sizeof(owner)) return false;
+    FILE* f = fopen(owner, "rb");
+    if (!f && errno == ENOENT) {
+        const char* first = *initial_tag ? initial_tag : "-";
+        char tmp[WR_PATH_MAX];
+        f = open_temp(tmp, sizeof(tmp), owner);
+        if (!f) return false;
+        bool ok = write_all(f, first, strlen(first)) && fflush(f) == 0 && fsync(fileno(f)) == 0;
+        if (fclose(f) != 0) ok = false;
+        if (!ok || rename(tmp, owner) != 0) {
+            remove(tmp);
+            return false;
+        }
+        snprintf(name, sizeof(name), "%s", first);
+    } else if (f) {
+        size_t n = fread(name, 1, sizeof(name), f);
+        bool ok = !ferror(f) && n < sizeof(name) && (n == 32 || (n == 1 && name[0] == '-'));
+        fclose(f);
+        if (!ok) return false;
+    } else return false;
+    int len = *active_tag && !strcmp(name, active_tag)
+        ? snprintf(path, WR_PATH_MAX, "%s/pending.bin", dir)
+        : snprintf(path, WR_PATH_MAX, "%s/pending-%s.bin", dir, *active_tag ? active_tag : "guest");
+    return len > 0 && len < WR_PATH_MAX;
+}
+
 wr_err_t wr_pending_load(wr_pending_store_t* store, const char* path) {
     memset(store, 0, sizeof(*store));
     snprintf(store->path, sizeof(store->path), "%s", path ? path : "");
@@ -668,10 +784,21 @@ wr_err_t wr_pending_load(wr_pending_store_t* store, const char* path) {
     }
     if (!f) return errno == ENOENT ? WR_OK : WR_ERR_IO;
     uint8_t header[12];
-    bool ok = fread(header, 1, sizeof(header), f) == sizeof(header) && memcmp(header, k_pending_magic, 8) == 0 &&
-              get_u32(header + 8) == WR_PENDING_SLOTS;
-    for (int i = 0; ok && i < WR_PENDING_SLOTS; ++i) {
-        wr_pending_t* slot = &store->slots[i];
+    bool ok = fread(header, 1, sizeof(header), f) == sizeof(header) && memcmp(header, k_pending_magic, 8) == 0;
+    uint32_t count = ok ? get_u32(header + 8) : 0;
+    ok = ok && count >= WR_PENDING_SLOTS && count <= WR_PENDING_MAX;
+    if (ok && count > WR_PENDING_SLOTS) {
+        size_t bytes = (count - WR_PENDING_SLOTS) * sizeof(*store->extra);
+        store->extra = wr_malloc(bytes);
+        if (!store->extra) {
+            fclose(f);
+            return WR_ERR_NOMEM;
+        }
+        memset(store->extra, 0, bytes);
+        store->extra_count = (int)count - WR_PENDING_SLOTS;
+    }
+    for (int i = 0; ok && i < (int)count; ++i) {
+        wr_pending_t* slot = mutable_slot(store, i);
         uint8_t flags[4], numbers[28];
         ok = fread(flags, 1, sizeof(flags), f) == sizeof(flags) &&
              fread(numbers, 1, sizeof(numbers), f) == sizeof(numbers);
@@ -693,7 +820,20 @@ wr_err_t wr_pending_load(wr_pending_store_t* store, const char* path) {
     }
     if (!ok) memset(store->slots, 0, sizeof(store->slots));
     bool receipts_ok = ok && load_receipts(f, store);
+    // 旧表没有选择记录。只有用户手动保留本页时才附加。/ Older queues have no optional choice records.
+    uint8_t record[24];
+    size_t n;
+    while (receipts_ok && (n = fread(record, 1, sizeof(record), f)) != 0) {
+        if (n != sizeof(record) || memcmp(record, "WRC1", 4) || get_u32(record + 4) >= count) {
+            receipts_ok = false;
+            break;
+        }
+        wr_pending_t* slot = mutable_slot(store, (int)get_u32(record + 4));
+        slot->rejected_remote = (wr_remote_key_t){get_u64(record + 8), get_u32(record + 16), get_u32(record + 20)};
+    }
+    receipts_ok = receipts_ok && !ferror(f);
     fclose(f);
+    if (!receipts_ok) wr_pending_free(store);
     return receipts_ok ? WR_OK : WR_ERR_IO;
 }
 
@@ -703,11 +843,11 @@ wr_err_t wr_pending_save(wr_pending_store_t* store) {
     if (!f) return WR_ERR_IO;
     uint8_t header[12];
     memcpy(header, k_pending_magic, 8);
-    put_u32(header + 8, WR_PENDING_SLOTS);
+    put_u32(header + 8, (uint32_t)wr_pending_capacity(store));
     bool ok = write_all(f, header, sizeof(header));
     uint64_t inflight = 0;
-    for (int i = 0; ok && i < WR_PENDING_SLOTS; ++i) {
-        const wr_pending_t* slot = &store->slots[i];
+    for (int i = 0; ok && i < wr_pending_capacity(store); ++i) {
+        const wr_pending_t* slot = mutable_slot(store, i);
         inflight += slot->inflight;
         uint8_t flags[4] = {slot->in_use ? 1 : 0, slot->position_dirty ? 1 : 0, 0, 0};
         uint8_t numbers[28];
@@ -729,6 +869,16 @@ wr_err_t wr_pending_save(wr_pending_store_t* store) {
     put_u64(tail + 12, store->unconfirmed_seconds);
     put_u64(tail + 20, inflight);
     ok = ok && write_all(f, tail, sizeof(tail));
+    for (int i = 0; ok && i < wr_pending_capacity(store); ++i) {
+        wr_remote_key_t key = mutable_slot(store, i)->rejected_remote;
+        if (!key.uid) continue;
+        uint8_t record[24] = {'W', 'R', 'C', '1'};
+        put_u32(record + 4, (uint32_t)i);
+        put_u64(record + 8, key.uid);
+        put_u32(record + 16, key.offset);
+        put_u32(record + 20, key.updated);
+        ok = write_all(f, record, sizeof(record));
+    }
     ok = ok && fflush(f) == 0 && fsync(fileno(f)) == 0;
     if (fclose(f) != 0) ok = false;
     if (!ok || !commit_pending(temp, store->path)) {
@@ -740,78 +890,140 @@ wr_err_t wr_pending_save(wr_pending_store_t* store) {
 }
 
 const wr_pending_t* wr_pending_at(const wr_pending_store_t* store, int index) {
-    if (index < 0 || index >= WR_PENDING_SLOTS || !store->slots[index].in_use) return NULL;
-    return &store->slots[index];
+    if (index < 0 || index >= wr_pending_capacity(store)) return NULL;
+    const wr_pending_t* slot = index < WR_PENDING_SLOTS ? &store->slots[index] : &store->extra[index - WR_PENDING_SLOTS];
+    return slot->in_use ? slot : NULL;
 }
 
 wr_err_t wr_pending_update(
     wr_pending_store_t* store, const wr_position_t* position, const char* book_id, const char* book_title,
     const char* psvts, uint32_t add_seconds, bool position_changed, uint32_t now_s
 ) {
+    return wr_pending_update_choice(store, position, book_id, book_title, psvts, add_seconds, position_changed,
+                                    now_s, (wr_remote_key_t){0});
+}
+
+wr_err_t wr_pending_update_choice(
+    wr_pending_store_t* store, const wr_position_t* position, const char* book_id, const char* book_title,
+    const char* psvts, uint32_t add_seconds, bool position_changed, uint32_t now_s, wr_remote_key_t rejected
+) {
     if (!store || !position || !book_id) return WR_ERR_ARG;
     wr_pending_t* slot = NULL;
-    for (int i = 0; i < WR_PENDING_SLOTS && !slot; ++i) {
-        if (store->slots[i].in_use && strcmp(store->slots[i].book_id, book_id) == 0) slot = &store->slots[i];
-    }
-    // 没有本书的槽位时用空槽，再没有就顶掉最久没读的那本。
-    // Without a slot for this book use an empty one, else replace the least recently read.
-    for (int i = 0; i < WR_PENDING_SLOTS && !slot; ++i) {
-        if (!store->slots[i].in_use) slot = &store->slots[i];
+    wr_pending_t* settled = NULL;
+    for (int i = 0; i < wr_pending_capacity(store); ++i) {
+        wr_pending_t* item = mutable_slot(store, i);
+        if (item->in_use && !strcmp(item->book_id, book_id)) {
+            slot = item;
+            break;
+        }
+        if (!item->seconds && !item->inflight && !item->position_dirty &&
+            (!settled || (!item->in_use && settled->in_use) ||
+             (item->in_use == settled->in_use && item->updated_s < settled->updated_s))) settled = item;
     }
     if (!slot) {
-        slot = &store->slots[0];
-        for (int i = 1; i < WR_PENDING_SLOTS; ++i) {
-            if (store->slots[i].updated_s < slot->updated_s) slot = &store->slots[i];
+        if (settled) slot = settled;
+        else {
+            if (wr_pending_capacity(store) >= WR_PENDING_MAX) return WR_ERR_UNAVAIL;
+            size_t bytes = (size_t)(store->extra_count + 1) * sizeof(*store->extra);
+            wr_pending_t* extra = wr_realloc(store->extra, bytes);
+            if (!extra) return WR_ERR_NOMEM;
+            store->extra = extra;
+            slot = &store->extra[store->extra_count++];
         }
         memset(slot, 0, sizeof(*slot));
     }
     snprintf(slot->book_id, sizeof(slot->book_id), "%s", book_id);
     snprintf(slot->book_title, sizeof(slot->book_title), "%s", book_title ? book_title : "");
     if (psvts && psvts[0]) snprintf(slot->psvts, sizeof(slot->psvts), "%s", psvts);
-    if (position_changed) {
+    if (position_changed || !slot->in_use) {
         slot->chapter_uid = position->chapter_uid;
         slot->chapter_idx = position->chapter_idx;
         slot->chapter_offset = position->chapter_offset;
         slot->progress = position->progress;
         snprintf(slot->summary, sizeof(slot->summary), "%s", position->summary);
-        slot->position_dirty = true;
+        slot->position_dirty |= position_changed;
+        slot->updated_s = now_s;
+        slot->rejected_remote = rejected;
     }
     uint64_t seconds = (uint64_t)slot->seconds + add_seconds;
     slot->seconds = seconds > UINT32_MAX ? UINT32_MAX : (uint32_t)seconds;
-    slot->updated_s = now_s ? now_s : (slot->updated_s ? slot->updated_s : 1);
     slot->in_use = true;
     store->dirty = true;
     return wr_pending_save(store);
 }
 
 wr_err_t wr_pending_claim(wr_pending_store_t* store) {
-    for (int i = 0; i < WR_PENDING_SLOTS; ++i) {
-        store->slots[i].inflight = store->slots[i].in_use ? store->slots[i].seconds : 0;
-        store->slots[i].seconds = 0;
+    for (int i = 0; i < wr_pending_capacity(store); ++i) {
+        wr_pending_t* slot = mutable_slot(store, i);
+        slot->inflight = slot->in_use ? slot->seconds : 0;
+        slot->seconds = 0;
     }
     store->dirty = true;
     wr_err_t err = wr_pending_save(store);
     if (err != WR_OK) {
-        for (int i = 0; i < WR_PENDING_SLOTS; ++i) {
-            store->slots[i].seconds = store->slots[i].inflight;
-            store->slots[i].inflight = 0;
+        for (int i = 0; i < wr_pending_capacity(store); ++i) {
+            wr_pending_t* slot = mutable_slot(store, i);
+            slot->seconds = slot->inflight;
+            slot->inflight = 0;
         }
+    }
+    return err;
+}
+
+wr_remote_key_t wr_remote_key(const wr_cloud_progress_t* cloud) {
+    if (!cloud->has_chapter_offset) return (wr_remote_key_t){0};
+    char* end;
+    uint64_t uid = strtoull(cloud->chapter_uid, &end, 10);
+    if (*end || !uid) return (wr_remote_key_t){0};
+    return (wr_remote_key_t){uid, cloud->chapter_offset, cloud->update_time};
+}
+
+bool wr_remote_key_matches(wr_remote_key_t key, wr_remote_key_t other) {
+    return key.uid && key.uid == other.uid && key.offset == other.offset && key.updated == other.updated;
+}
+
+bool wr_progress_protect_remote(const wr_pending_t* local, const wr_cloud_progress_t* cloud) {
+    if (!cloud->chapter_uid[0] && !cloud->percent_x100) return false;
+    if (wr_remote_key_matches(local->rejected_remote, wr_remote_key(cloud))) return false;
+    char uid[24];
+    snprintf(uid, sizeof(uid), "%llu", (unsigned long long)local->chapter_uid);
+    if (cloud->has_chapter_offset && !strcmp(uid, cloud->chapter_uid) &&
+        local->chapter_offset == cloud->chapter_offset) return false;
+    return !local->position_dirty || local->updated_s < 1600000000 || cloud->update_time < 1600000000 ||
+           cloud->update_time >= local->updated_s;
+}
+
+wr_err_t wr_pending_claim_chunk(wr_pending_store_t* store, int index, const char* book_id, uint32_t seconds) {
+    if (!store || !book_id || !seconds || index < 0 || index >= wr_pending_capacity(store)) return WR_ERR_ARG;
+    wr_pending_t* slot = mutable_slot(store, index);
+    if (!slot->in_use || strcmp(book_id, slot->book_id) || slot->inflight || slot->seconds < seconds) return WR_ERR_ARG;
+    slot->seconds -= seconds;
+    slot->inflight = seconds;
+    store->dirty = true;
+    wr_err_t err = wr_pending_save(store);
+    if (err != WR_OK) {
+        slot->seconds += seconds;
+        slot->inflight = 0;
     }
     return err;
 }
 
 wr_err_t wr_pending_settle(wr_pending_store_t* store, int index, const wr_pending_t* claimed,
                            uint32_t seconds_consumed, bool position_reported) {
-    if (!claimed || !claimed->in_use || index < 0 || index >= WR_PENDING_SLOTS) return WR_ERR_ARG;
-    wr_pending_t* slot = &store->slots[index];
+    if (!claimed || !claimed->in_use || index < 0 || index >= wr_pending_capacity(store)) return WR_ERR_ARG;
+    wr_pending_t* slot = mutable_slot(store, index);
     if (!slot->in_use || strcmp(slot->book_id, claimed->book_id)) return WR_ERR_ARG;
     // 退回明确未生效的秒数。飞行期间已有新的位置时，旧回执不清掉它。
     // Restore seconds known not to have applied. An old acknowledgment cannot clear a newer position.
     uint32_t retry = slot->inflight > seconds_consumed ? slot->inflight - seconds_consumed : 0;
     slot->seconds = retry > UINT32_MAX - slot->seconds ? UINT32_MAX : slot->seconds + retry;
     slot->inflight = 0;
-    if (position_reported && slot->chapter_uid == claimed->chapter_uid && slot->chapter_offset == claimed->chapter_offset) {
+    if (position_reported && slot->updated_s == claimed->updated_s && slot->chapter_uid == claimed->chapter_uid &&
+        slot->chapter_offset == claimed->chapter_offset &&
+        ((!slot->rejected_remote.uid && !claimed->rejected_remote.uid) ||
+         wr_remote_key_matches(slot->rejected_remote, claimed->rejected_remote))) {
         slot->position_dirty = false;
+        slot->rejected_remote = (wr_remote_key_t){0};
     }
     store->dirty = true;
     return WR_OK;
