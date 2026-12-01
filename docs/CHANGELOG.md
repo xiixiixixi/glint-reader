@@ -3,6 +3,11 @@
 按日期和作者简述对用户可见的功能变化；详细实现历史见 Git。使用方法见 [README](../README.zh-CN.md)。
 User-visible changes by date and author; Git retains implementation history. See [README](../README.md) for usage.
 
+## v0.2.1 · 电量显示与自动休眠
+
+- 首页和阅读页显示剩余电量，可以看到小纸是否正在充电。
+- 首页、正文和空闲的微信书架静置 5 分钟会自动休眠。下载中的书和字库可以继续传完，短按电源键可回到原页。
+
 ## v0.2.0 · 网页安装与字库下载
 
 - 电脑浏览器可以直接连接小纸并安装固件，安装页自动选择所需文件与写入位置。

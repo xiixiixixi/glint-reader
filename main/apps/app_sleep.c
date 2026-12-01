@@ -30,9 +30,9 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
 
     ui_draw_button(fb, action_rect(STANDBY_Y), "立即休眠", false);
     ui_text(fb, UI_MARGIN, STANDBY_Y + UI_BTN_H + 24, UI_PX_BODY,
-            "短按电源键也会休眠。", EPD_DRAW_ALIGN_LEFT, false);
+            "静置 5 分钟自动休眠。", EPD_DRAW_ALIGN_LEFT, false);
     ui_text(fb, UI_MARGIN, STANDBY_Y + UI_BTN_H + 76, UI_PX_BODY,
-            "再短按一次，回到原来的位置。", EPD_DRAW_ALIGN_LEFT, false);
+            "短按电源键休眠，再按回到原页。", EPD_DRAW_ALIGN_LEFT, false);
 
     ui_draw_button(fb, action_rect(POWER_OFF_Y), "关机", false);
     ui_text(fb, UI_MARGIN, POWER_OFF_Y + UI_BTN_H + 24, UI_PX_BODY,

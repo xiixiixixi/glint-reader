@@ -24,6 +24,7 @@ static i2c_master_dev_handle_t s_dev;
 static pmu_snapshot_t s_snap;
 static uint16_t s_seq = 1;
 static bool s_ready;
+static TickType_t s_status_tick;
 static uint8_t s_last_payload[PMU_FRAME_PAYLOAD_SIZE];
 static uint8_t s_last_plen;
 
@@ -159,12 +160,31 @@ static void parse_diag(const uint8_t* raw) {
     s_snap.diag_adc = rd16(&raw[20]);
 }
 
-static void parse_quick(const uint8_t* raw) {
-    if (!crc_ok(raw, 6, rd16(&raw[6]))) return;
-    s_snap.qb_mv = rd16(&raw[0]);
-    s_snap.qb_soc = rd16(&raw[2]);
-    s_snap.qb_charge = raw[4];
-    s_snap.qb_flags = raw[5];
+static esp_err_t refresh_quick_battery(void) {
+    uint8_t raw[PMU_QUICK_BATTERY_SIZE];
+    esp_err_t err = pmu_read_reg(PMU_REG_QUICK_BATTERY, raw, sizeof(raw));
+    if (err == ESP_OK && !crc_ok(raw, 6, rd16(&raw[6]))) err = ESP_ERR_INVALID_CRC;
+    s_snap.qb_mv = err == ESP_OK ? rd16(&raw[0]) : 0;
+    s_snap.qb_soc = err == ESP_OK ? rd16(&raw[2]) : UINT16_MAX;
+    s_snap.qb_charge = err == ESP_OK ? raw[4] : PMU_CHARGE_UNKNOWN;
+    s_snap.qb_flags = err == ESP_OK ? raw[5] : 0;
+    return err;
+}
+
+esp_err_t read_pico_pmu_read_battery(pmu_battery_t* out) {
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    *out = (pmu_battery_t){ .percent = -1, .charge_state = PMU_CHARGE_UNKNOWN };
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = refresh_quick_battery();
+    if (err != ESP_OK) return err;
+    if ((s_snap.qb_flags & (1u << 1)) && s_snap.qb_soc <= 1000) {
+        out->percent = (s_snap.qb_soc + 5) / 10;
+    }
+    if ((s_snap.qb_flags & 1u) && s_snap.qb_mv >= 2700 && s_snap.qb_mv <= 4400) {
+        out->millivolts = s_snap.qb_mv;
+    }
+    if (s_snap.qb_charge <= PMU_CHARGE_FAULT) out->charge_state = s_snap.qb_charge;
+    return ESP_OK;
 }
 
 static void parse_event(const uint8_t* raw) {
@@ -172,6 +192,23 @@ static void parse_event(const uint8_t* raw) {
     s_snap.event_ok =
         s_snap.event.event_id != 0 &&
         crc_ok(raw, 14, s_snap.event.crc16);
+}
+
+static esp_err_t refresh_events(void) {
+    uint8_t count = 0;
+    uint8_t raw[PMU_EVENT_SIZE];
+    esp_err_t err = pmu_read_reg(PMU_REG_EVENT_COUNT, &count, sizeof(count));
+    s_snap.pending_events = err == ESP_OK ? count : 0;
+    if (err == ESP_OK && count != 0) {
+        err = pmu_read_reg(PMU_REG_EVENT_PEEK, raw, sizeof(raw));
+        if (err == ESP_OK) {
+            parse_event(raw);
+            return s_snap.event_ok ? ESP_OK : ESP_ERR_INVALID_CRC;
+        }
+    }
+    s_snap.event_ok = false;
+    memset(&s_snap.event, 0, sizeof(s_snap.event));
+    return err;
 }
 
 static void parse_config(const uint8_t* p) {
@@ -385,9 +422,18 @@ void read_pico_pmu_drain_events(void) {
 }
 
 bool read_pico_pmu_take_key_short(void) {
+    if (s_dev == NULL) return false;
+    // Keep the PMU's recommended one-second STATUS heartbeat. Between heartbeats
+    // an idle key scan only reads the one-byte queue count.
+    const TickType_t now = xTaskGetTickCount();
+    if (now - s_status_tick >= pdMS_TO_TICKS(1000)) {
+        uint8_t raw[PMU_STATUS_SIZE];
+        s_status_tick = now;
+        s_snap.status_ok = pmu_read_reg(PMU_REG_STATUS, raw, sizeof(raw)) == ESP_OK && parse_status(raw);
+    }
     bool lock = false;
     for (int i = 0; i < PMU_EVENT_FIFO_DEPTH; i++) {
-        if (read_pico_pmu_poll() != ESP_OK) break;
+        if (refresh_events() != ESP_OK) break;
         if (!s_snap.event_ok || s_snap.pending_events == 0) break;
         uint8_t type = s_snap.event.type;
         uint16_t id = s_snap.event.event_id;
@@ -574,9 +620,6 @@ static esp_err_t refresh_core(bool full) {
     uint8_t ident[PMU_IDENTITY_SIZE];
     uint8_t status[PMU_STATUS_SIZE];
     uint8_t diag[PMU_DIAGNOSTICS_SIZE];
-    uint8_t quick[PMU_QUICK_BATTERY_SIZE];
-    uint8_t ev[PMU_EVENT_SIZE];
-    uint8_t count = 0;
 
     esp_err_t err = pmu_read_reg(PMU_REG_IDENTITY, ident, sizeof(ident));
     if (err != ESP_OK) {
@@ -603,18 +646,8 @@ static esp_err_t refresh_core(bool full) {
     }
     s_snap.status_ok = st_ok;
 
-    if (pmu_read_reg(PMU_REG_QUICK_BATTERY, quick, sizeof(quick)) == ESP_OK) {
-        parse_quick(quick);
-    }
-    if (pmu_read_reg(PMU_REG_EVENT_COUNT, &count, 1) == ESP_OK) {
-        s_snap.pending_events = count;
-    }
-    if (count != 0 && pmu_read_reg(PMU_REG_EVENT_PEEK, ev, sizeof(ev)) == ESP_OK) {
-        parse_event(ev);
-    } else {
-        s_snap.event_ok = false;
-        memset(&s_snap.event, 0, sizeof(s_snap.event));
-    }
+    (void)refresh_quick_battery();
+    (void)refresh_events();
 
     if (full) {
         if (pmu_read_reg(PMU_REG_DIAGNOSTICS, diag, sizeof(diag)) == ESP_OK) {
@@ -693,9 +726,9 @@ esp_err_t read_pico_pmu_init(i2c_master_bus_handle_t bus_handle, const read_pico
         (unsigned long)s_snap.boot_id,
         pmu_power_name(s_snap.power_state)
     );
-    if (s_snap.fw_major != PMU_FW_MAJOR ||
-        s_snap.fw_minor != PMU_FW_MINOR ||
-        s_snap.fw_patch < PMU_FW_PATCH) {
+    const uint8_t installed[] = {s_snap.fw_major, s_snap.fw_minor, s_snap.fw_patch};
+    const uint8_t minimum[] = {PMU_FW_MAJOR, PMU_FW_MINOR, PMU_FW_PATCH};
+    if (s_ready && memcmp(installed, minimum, sizeof(minimum)) < 0) {
         ESP_LOGW(
             TAG, "CW32 fw %u.%u.%u older than host expect %u.%u.%u",
             s_snap.fw_major, s_snap.fw_minor, s_snap.fw_patch,

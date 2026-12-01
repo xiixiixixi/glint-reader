@@ -303,7 +303,7 @@ flowchart TD
 ### 6.5 休眠与关机（[main/sleep.c](../main/sleep.c)、[main/apps/app_sleep.c](../main/apps/app_sleep.c)）
 
 - 短按电源键或点「立即休眠」进入浅睡。IOE INT（GPIO41 低电平）检测电源键唤醒，短按后恢复原页。
-- 无操作 24 小时（`APP_AUTO_SLEEP_MS`）也进入休眠。独占 PMU 的页面和声明 `blocks_idle_sleep` 的页面不计时。关机由用户手动触发。
+- 无操作 5 分钟（`APP_AUTO_SLEEP_MS`）进入休眠。触摸或翻页会重新计时。独占 PMU 的自检、传书服务和页面声明的活动传输会推迟休眠。关机由用户手动触发。
 - 主循环在关机前让当前页收尾，`app_enter_host_power_off()` 经 PMU 执行关机，成功**不返回**。关机后长按电源键开机。休眠或关机失败时回到页面并恢复外设。
 - 休眠和关机前都让触摸进入低功耗并关闭加速度计。关机时将 CW_INT 配置为输出低电平，避免关机后 INT# 被拉住。
 - 字体设置存于 NVS 的 `read_pico` 命名空间。自检结果在 `pmu_st` 的 `blob` 键（magic 0xAA）。

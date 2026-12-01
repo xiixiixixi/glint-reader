@@ -67,19 +67,19 @@ typedef struct {
 
 /* ---- 页面 / Page ---- */
 
-/// 进页：启动后台、保持联网、上传离线攒下的进度并刷新书架。
-/// Enter the page: start the worker, hold the network, upload offline progress and refresh the shelf.
+/// 进页：启动后台、上传离线攒下的进度并刷新书架。
+/// Enter the page: start the worker, upload offline progress and refresh the shelf.
 void weread_page_enter(void);
-/// 离页：停止下载并释放联网保持；在途的上传会自行完成。
-/// Leave the page: stop any download and release the network hold; an in-flight upload finishes on its own.
+/// 离页：停止下载和扫码等待，在途上传自行完成。
+/// Leave the page: stop downloads and QR polling. An in-flight upload finishes on its own.
 void weread_page_exit(void);
 /// TF 卡失效：停止下载并清空书架显示。/ Card lost: stop any download and clear the shelf display.
 void weread_page_media_lost(void);
 /// 界面线程每轮调用：把后台取回的章节落盘、应用上传结果。返回 true 表示状态变了需要重绘。
 /// Call every UI loop: write fetched chapters to the card and apply upload results. True when a redraw is needed.
 bool weread_page_tick(void);
-/// 微信读书后台此刻是否联网。联网期间刷屏要用「批量读写」的行缓冲余量（同传书页），否则会欠载清屏重画。
-/// Whether the WeRead worker's network is up. Presents use the bulk-I/O scan margin meanwhile
+/// 微信读书后台是否持有无线驱动。此时刷屏要用「批量读写」的行缓冲余量（同传书页），否则会欠载清屏重画。
+/// Whether the WeRead worker holds the radio driver. Presents use the bulk-I/O scan margin meanwhile
 /// (as the Transfer page does); without it the scan underruns and the panel is cleared and redrawn.
 bool weread_net_is_up(void);
 

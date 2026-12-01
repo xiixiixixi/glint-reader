@@ -60,6 +60,7 @@
 #include "settings.h"
 #include "ttf_font.h"
 #include "ui_kit.h"
+#include "ui_battery.h"
 #include "ui_gesture.h"
 #include "ui_menu.h"
 #include "weread.h"
@@ -192,12 +193,22 @@ static EpdRect body_rect(void) {
 static EpdRect reader_back_rect(void) {
     return ui_bar_rect(0, 4);
 }
-static EpdRect progress_rect(void) {
+static EpdRect reader_footer(void) {
     EpdRect track = ui_bar_rect(0, 1);
     int inset = reader_back_rect().width + UI_GAP;
     track.x += inset;
     track.width -= inset;
     return track;
+}
+static EpdRect progress_rect(void) {
+    EpdRect track = reader_footer();
+    track.width -= UI_BATTERY_WIDTH + UI_GAP;
+    return track;
+}
+static EpdRect reader_battery_rect(void) {
+    EpdRect footer = reader_footer();
+    return (EpdRect){footer.x + footer.width - UI_BATTERY_WIDTH, footer.y,
+                     UI_BATTERY_WIDTH, UI_BATTERY_HEIGHT};
 }
 static EpdRect row_rect(int row, bool toc) {
     int h = toc ? (UI_CONTENT_BOTTOM - UI_CONTENT_TOP) / BOOK_TOC_ROWS : UI_BTN_H + UI_GAP;
@@ -579,13 +590,14 @@ static void draw_reader(uint8_t* fb, size_t page) {
         }
     }
     epd_fill_rect((EpdRect){track.x, track.y + 16, track.width * (int)percent(page) / 100, 12}, UI_GRAY_BLACK, fb);
+    ui_battery_draw(fb, reader_battery_rect());
     char name[96], suffix[64], line[176];
     if (book_layout_complete())
         snprintf(suffix, sizeof(suffix), " · 本章 %u/%u · 全书 %u%%", (unsigned)page + 1,
                  (unsigned)book_layout_page_count(), percent(page));
     else snprintf(suffix, sizeof(suffix), " · 本章 %u/… · 全书 %u%%", (unsigned)page + 1, percent(page));
     copy_text(name, sizeof(name), s_save_failed ? "进度未保存，稍后重试" : s_title);
-    fit_text(name, UI_PX_CAPTION, track.width - ttf_text_width_px(UI_PX_CAPTION, suffix));
+    fit_text(name, UI_PX_CAPTION, reader_footer().width - ttf_text_width_px(UI_PX_CAPTION, suffix));
     snprintf(line, sizeof(line), "%s%s", name, suffix);
     ui_text(fb, track.x, track.y + 36, UI_PX_CAPTION, line, EPD_DRAW_ALIGN_LEFT, false);
     if (s_toolbar) {
@@ -772,7 +784,7 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
             // 页码即时更新；百分比不变时轨道像素不变，DU不会擦掉整条轨道。
             // Page numbers stay current; unchanged percentages leave the track unchanged, so DU never wipes the whole track.
             err = (enum EpdDrawError)(err | update_display_area_with(ctx->hl, &E0470_FOLLOW_WAVEFORM,
-                                                                     MODE_DU, progress_rect()));
+                                                                     MODE_DU, reader_footer()));
             ESP_LOGI(TAG, "reader regions body_h=%d footer=diff pct=%u", s_area.height, percent(s_page));
         }
     }
@@ -1408,6 +1420,7 @@ static app_redraw_t action_at(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     if (s_view == READING) {
         if (s_image_open) return close_image();
         if (ui_rect_hit(reader_back_rect(), x, y)) return close_reader(ctx);
+        if (ui_rect_hit(reader_battery_rect(), x, y)) return APP_REDRAW_NONE;
         if (ttf_font_is_builtin() && y < 140) { goto_font(ctx); return APP_REDRAW_NONE; }
         if (s_toolbar) {
             const int tool = tool_at(x, y, NULL);
@@ -1503,6 +1516,7 @@ static app_redraw_t action_at(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     return APP_REDRAW_NONE;
 }
 static void on_enter(app_ctx_t* ctx) {
+    ui_battery_refresh(ctx->now_ms);
     s_resume_path[0] = 0;
     s_restore_reading = ctx->returning && s_font_return_path[0] && !s_open_path[0];
     s_external_reader = s_restore_reading && s_font_return_external;
@@ -1831,6 +1845,16 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
                               (ctx->touch && ctx->touch->touched) || ctx->now_ms - s_last_turn_ms < 800;
             if (book_shake_feed(&s_shake, ev.aoi2_src & 0x40, suppressed, ctx->now_ms)) return turn_page(ctx, 1);
         }
+    }
+    if (s_view == READING && !s_image_open && !s_clear_confirm && !s_du_count &&
+        !(ctx->touch && ctx->touch->touched) && ui_battery_refresh(ctx->now_ms)) {
+        lock_draw();
+        invalidate_prep();
+        s_area = reader_battery_rect();
+        ui_battery_draw(ctx->fb, s_area);
+        unlock_draw();
+        s_mode = MODE_GL16;
+        return APP_REDRAW_AREA;
     }
     return APP_REDRAW_NONE;
 }

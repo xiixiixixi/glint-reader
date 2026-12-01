@@ -152,8 +152,8 @@ struct app_desc_s {
 
 // 短按进休眠，短按回原页。关机单独手动触发，需要长按开机。
 // Short presses enter standby and return to the same page. Shutdown is explicit and boots with a long press.
-// 保留 24 小时兜底休眠，避免短时间空闲打断平时阅读。/ Keep the 24-hour safeguard to avoid interrupting normal reading.
-#define APP_AUTO_SLEEP_MS (24 * 60 * 60 * 1000)
+// 留出读一页的时间；触摸和进行中的传输会重新计时。/ Allow time to read a page; touch and active transfers restart the timer.
+#define APP_AUTO_SLEEP_MS (5 * 60 * 1000)
 #define APP_LOCK_POLL_MS 100
 #define APP_LOCK_IGNORE_BOOT_MS 2000
 #define APP_LOCK_IGNORE_SELFTEST_MS 2000

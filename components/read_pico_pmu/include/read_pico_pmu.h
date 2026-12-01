@@ -144,6 +144,15 @@ esp_err_t read_pico_pmu_deinit(void);
 bool read_pico_pmu_ready(void);
 const pmu_snapshot_t* read_pico_pmu_get(void);
 
+typedef struct {
+    int percent;           ///< 0..100, or -1 until the PMU has an estimate.
+    uint16_t millivolts;   ///< 0 if the PMU has no valid voltage.
+    uint8_t charge_state;  ///< PMU_CHARGE_*; available independently of percent.
+} pmu_battery_t;
+
+/// Read the CRC-protected 8-byte battery register. On error, all fields are unknown.
+esp_err_t read_pico_pmu_read_battery(pmu_battery_t* out);
+
 /// 读 IDENTITY / STATUS / DIAG / 事件 / 配置 / 时间 / 闹钟。
 /// / Read IDENTITY / STATUS / DIAG / event / config / time / alarm.
 esp_err_t read_pico_pmu_refresh(void);

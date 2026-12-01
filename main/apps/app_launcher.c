@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "app_registry.h"
+#include "ui_battery.h"
 #include "ui_gesture.h"
 #include "ui_kit.h"
 #include "weread.h"
@@ -189,9 +190,9 @@ static void draw_reading_card(uint8_t* fb, EpdRect card) {
 }
 
 static void render(app_ctx_t* ctx, uint8_t* fb) {
-    (void)ctx;
     ui_clear_page(fb);
     ui_draw_brand_header(fb, UI_BRAND_NAME, NULL);
+    ui_battery_draw(fb, ui_battery_header_area(ctx));
     draw_reading_card(fb, action_rect(0));
 
     for (size_t i = 1; i < sizeof(s_actions) / sizeof(s_actions[0]); ++i) {
@@ -206,12 +207,15 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
 }
 
 static void on_enter(app_ctx_t* ctx) {
+    ui_battery_refresh(ctx->now_ms);
     refresh_stats(ctx);
 }
 
 static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (ctx->now_ms - s_stats_checked_ms < STATS_CHECK_MS) return APP_REDRAW_NONE;
-    return refresh_stats(ctx) ? APP_REDRAW_PAGE : APP_REDRAW_NONE;
+    bool stats_changed = refresh_stats(ctx);
+    app_redraw_t battery = ui_battery_header_tick(ctx);
+    return stats_changed ? APP_REDRAW_PAGE : battery;
 }
 
 static app_redraw_t on_gesture(app_ctx_t* ctx, const ui_gesture_event_t* event) {
@@ -234,4 +238,5 @@ const app_desc_t app_launcher = {
     .render = render,
     .on_gesture = on_gesture,
     .on_tick = on_tick,
+    .area_hint = ui_battery_header_area,
 };

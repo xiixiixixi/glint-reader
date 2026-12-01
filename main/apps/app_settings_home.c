@@ -8,6 +8,7 @@
 #include <stddef.h>
 
 #include "app_registry.h"
+#include "ui_battery.h"
 #include "ui_gesture.h"
 #include "ui_kit.h"
 #include "ui_menu.h"
@@ -27,10 +28,14 @@ static EpdRect tool_rect(size_t index) {
     return ui_grid_rect(0, 1, (int)index, UI_CONTENT_TOP + 24, 104);
 }
 
+static void on_enter(app_ctx_t* ctx) {
+    ui_battery_refresh(ctx->now_ms);
+}
+
 static void render(app_ctx_t* ctx, uint8_t* fb) {
-    (void)ctx;
     ui_clear_page(fb);
     ui_draw_brand_header(fb, "设置", NULL);
+    ui_battery_draw(fb, ui_battery_header_area(ctx));
     for (size_t i = 0; i < sizeof(s_items) / sizeof(s_items[0]); ++i) {
         ui_draw_button(fb, tool_rect(i), s_items[i].label, false);
     }
@@ -59,6 +64,9 @@ const app_desc_t app_settings_home = {
     .title = "设置",
     .detail = "字体、休眠和设备工具",
     .enter_full = true,
+    .on_enter = on_enter,
     .render = render,
     .on_gesture = on_gesture,
+    .on_tick = ui_battery_header_tick,
+    .area_hint = ui_battery_header_area,
 };

@@ -30,6 +30,7 @@ idf_component_register(
         "app/app_loop.c"
         "app/app_registry.c"
         "ui/ui_kit.c"
+        "ui/ui_battery.c"
         "ui/ui_gesture.c"
         "ui/ui_wifi_qr.c"
         "ui/datamatrix.c"

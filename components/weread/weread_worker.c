@@ -66,6 +66,7 @@
 #define TAG "weread"
 
 #define WR_NET_IDLE_MS 15000
+#define WR_NET_OFF_MS 60000
 #define WR_SLEEP_JUMP_MS 3000
 #define WR_STANDBY_WAIT_MS 3000
 #define WR_STANDBY_LOGIN_GRACE_MS 350
@@ -123,12 +124,13 @@ static struct {
     bool network_cancelled;
     standby_state_t standby;
     bool transfer_claim;
-    bool hold_net;
     bool cancel_job;
     uint32_t version; ///< 状态或进度有变化时递增，界面据此重绘。/ Bumped on state or progress changes; the page redraws then.
     weread_state_t state;
     char status[96];
     bool has_session;
+    bool login_wanted;
+    uint32_t login_generation;
     char login_url[192];
     int64_t login_deadline_ms;
     wr_pending_store_t pending; ///< 上传任务的输入快照。/ Input snapshot for the upload job.
@@ -220,11 +222,15 @@ static bool job_cancelled(void) {
     return *weread_net_cancel_flag();
 }
 
-static void set_state(weread_state_t state, const char* text) {
-    LOCK();
+static void set_state_locked(weread_state_t state, const char* text) {
     s_shared.state = state;
     snprintf(s_shared.status, sizeof(s_shared.status), "%s", text);
     ++s_shared.version;
+}
+
+static void set_state(weread_state_t state, const char* text) {
+    LOCK();
+    set_state_locked(state, text);
     UNLOCK();
 }
 
@@ -309,7 +315,8 @@ static void do_cloud_today(void) {
     s_shared.cloud_day = today;
     s_shared.cloud_seconds = err == WR_OK ? seconds : 0;
     s_shared.cloud_last_ms = esp_timer_get_time() / 1000;
-    s_shared.cloud_next_ms = s_shared.cloud_last_ms + (err == WR_OK ? WR_CLOUD_REFRESH_MS : WR_CLOUD_RETRY_MS);
+    const bool needs_retry = err != WR_OK && err != WR_ERR_NEEDS_KEY && err != WR_ERR_AUTH;
+    s_shared.cloud_next_ms = s_shared.cloud_last_ms + (needs_retry ? WR_CLOUD_RETRY_MS : WR_CLOUD_REFRESH_MS);
     UNLOCK();
     if (err == WR_OK) ESP_LOGI(TAG, "cloud reading today: %" PRIu64 " seconds", seconds);
     else if (err != WR_ERR_CANCEL) ESP_LOGI(TAG, "cloud reading today unavailable: %s", wr_strerror(err));
@@ -459,26 +466,37 @@ static void do_shelf(void) {
     set_state(WR_STATE_READY, "书架已同步");
 }
 
-static void do_login(void) {
+static bool login_wanted(uint32_t generation) {
+    LOCK();
+    const bool wanted = s_shared.login_wanted && s_shared.login_generation == generation;
+    UNLOCK();
+    return wanted;
+}
+
+static void run_login(wr_client_t* login, uint32_t generation) {
     char qr[192];
-    wr_err_t err = wr_login_begin(&s_client, qr, sizeof(qr));
+    wr_err_t err = wr_login_begin(login, qr, sizeof(qr));
     if (err == WR_ERR_NET) {
         // 网络没起来就先联网；失败原因已经写进状态，这里不再覆盖。
         // Bring the network up first; the reason is already in the status, so do not overwrite it.
-        if (net_ready() != ESP_OK) return;
-        err = wr_login_begin(&s_client, qr, sizeof(qr));
+        if (!login_wanted(generation) || net_ready() != ESP_OK || !login_wanted(generation)) return;
+        err = wr_login_begin(login, qr, sizeof(qr));
     }
     if (err != WR_OK) {
-        fail_state(err, "无法发起登录，请重试");
+        if (login_wanted(generation)) fail_state(err, "无法发起登录，请重试");
         return;
     }
     LOCK();
+    if (!s_shared.login_wanted || s_shared.login_generation != generation) {
+        UNLOCK();
+        return;
+    }
     snprintf(s_shared.login_url, sizeof(s_shared.login_url), "%s", qr);
     s_shared.login_deadline_ms = esp_timer_get_time() / 1000 + WR_LOGIN_TIMEOUT_MS;
+    set_state_locked(WR_STATE_LOGIN, "请用微信读书 App 扫码登录");
     UNLOCK();
-    set_state(WR_STATE_LOGIN, "请用微信读书 App 扫码登录");
     for (;;) {
-        if (job_cancelled()) {
+        if (job_cancelled() || !login_wanted(generation)) {
             err = WR_ERR_CANCEL;
             break;
         }
@@ -490,23 +508,32 @@ static void do_login(void) {
             err = WR_ERR_AUTH;
             break;
         }
-        err = wr_login_poll(&s_client);
+        err = wr_login_poll(login);
         if (err == WR_OK) break;
         if (err != WR_ERR_PENDING) break;
     }
     LOCK();
+    if (!s_shared.login_wanted || s_shared.login_generation != generation) {
+        UNLOCK();
+        return;
+    }
     s_shared.login_url[0] = '\0';
-    UNLOCK();
     if (err == WR_OK) {
-        sync_session_flag();
-        LOCK();
+        s_client.session = login->session;
+        s_client.auth_failures = login->auth_failures;
+        s_shared.has_session = wr_client_has_session(&s_client);
+        s_shared.login_wanted = false;
+        s_shared.requests &= ~(uint32_t)REQ_LOGIN;
         s_shared.requests |= REQ_SHELF;
         s_shared.cloud_state = WR_CLOUD_TODAY_IDLE;
         s_shared.cloud_day = 0;
         s_shared.cloud_seconds = 0;
         s_shared.cloud_last_ms = 0;
         s_shared.cloud_next_ms = 0;
-        UNLOCK();
+    }
+    UNLOCK();
+    if (err == WR_OK) {
+        if (s_client.platform->session_changed) s_client.platform->session_changed(&s_client.session);
         wake();
         return;
     }
@@ -521,6 +548,31 @@ static void do_login(void) {
     } else {
         fail_state(err, "登录失败，请重试");
     }
+}
+
+static void do_login(void) {
+    LOCK();
+    const bool wanted = s_shared.login_wanted;
+    const uint32_t generation = s_shared.login_generation;
+    UNLOCK();
+    if (!wanted) return;
+    // 等扫码期间只在外部内存保存临时会话，取消的旧轮次不能写入账号。
+    // Keep provisional credentials in external memory until the current scan succeeds.
+    wr_client_t* login = wr_malloc(sizeof(*login));
+    if (login) {
+        wr_platform_t platform = *s_client.platform;
+        platform.session_changed = NULL;
+        wr_client_init(login, &platform, &s_client.session);
+        run_login(login, generation);
+        free(login);
+    } else {
+        set_state(WR_STATE_ERROR, "无法发起登录，请重试");
+    }
+    LOCK();
+    if (generation == s_shared.login_generation && !(job_cancelled() && (s_shared.requests & REQ_LOGIN))) {
+        s_shared.login_wanted = false;
+    }
+    UNLOCK();
 }
 
 static void do_download(void) {
@@ -651,7 +703,7 @@ static void worker_park_if_requested(void) {
         }
 
         if (weread_net_is_up()) weread_net_down();
-        const bool radio_off = standby_radio_off();
+        const bool radio_off = !weread_net_is_up() && standby_radio_off();
         LOCK();
         if (s_shared.standby == STANDBY_REQUESTED) {
             s_shared.standby = radio_off ? STANDBY_PARKED : STANDBY_FAILED;
@@ -689,6 +741,9 @@ static uint32_t worker_run_requests(uint32_t requests, bool cancel) {
         jobs[i].run();
         completed |= bit;
         LOCK();
+        if (bit == REQ_LOGIN && s_shared.standby == STANDBY_RUNNING && !s_shared.cancel_job) {
+            *weread_net_cancel_flag() = false;
+        }
         s_shared.active_job = 0;
         UNLOCK();
     }
@@ -705,16 +760,15 @@ static void worker_main(void* arg) {
         worker_park_if_requested();
         bool up = weread_net_is_up();
         uint32_t requests;
-        bool hold, cancel;
+        bool cancel;
         LOCK();
         requests = s_shared.requests;
         s_shared.requests = 0;
-        hold = s_shared.hold_net;
         cancel = s_shared.cancel_job;
         UNLOCK();
         // 等待新请求；联网或手头有活时定期醒来，检查空闲与浅睡。
         // Wait for requests; wake periodically while online or busy to check idleness and light sleep.
-        ulTaskNotifyTake(pdTRUE, (up || requests || hold) ? pdMS_TO_TICKS(250) : portMAX_DELAY);
+        ulTaskNotifyTake(pdTRUE, (up || requests) ? pdMS_TO_TICKS(250) : portMAX_DELAY);
 
         int64_t now = esp_timer_get_time() / 1000;
         TickType_t ticks = xTaskGetTickCount();
@@ -740,10 +794,9 @@ static void worker_main(void* arg) {
         cancel = cancel || s_shared.cancel_job;
         UNLOCK();
         *weread_net_cancel_flag() = cancel;
-        if (requests) last_activity = now;
-
         const uint32_t deferred = worker_run_requests(requests, cancel);
         if (requests) {
+            last_activity = esp_timer_get_time() / 1000;
             // 后台任务的栈在 PSRAM 上，溢出只能事后发现：余量不足 4 KB 时提前给出警告。
             // The worker's stack is in PSRAM and an overflow is only found after the fact, so
             // warn when less than 4 KB is left.
@@ -755,16 +808,20 @@ static void worker_main(void* arg) {
         s_shared.requests |= deferred;
         s_shared.cancel_job = false;
         bool more = s_shared.requests != 0;
-        hold = s_shared.hold_net;
         UNLOCK();
         *weread_net_cancel_flag() = false;
 
-        // 页面不留网络、也没有待办时，空闲 15 秒后切到 Wi-Fi 省电，但不断开：断开重连要一两秒，
-        // 而且停止 Wi-Fi 时偶发卡十秒（2026-11-27 真机）。
-        // With no page holding it and nothing queued, switch Wi-Fi to power save after 15 idle seconds but
-        // keep it associated: redialling costs a second or two and the stop once hung for ten (device, 2026-11-27).
-        if (weread_net_is_up() && !hold && !more && esp_timer_get_time() / 1000 - last_activity >= WR_NET_IDLE_MS) {
-            if (weread_net_idle()) ESP_LOGI(TAG, "network idle, power save");
+        // 各页面共用任务间的短暂连接，连续空闲一分钟后释放无线；后续请求自行重连。
+        // Share the link briefly between jobs on any page. After a minute idle, release it until the next request.
+        if (weread_net_is_up() && !more) {
+            const int64_t idle_ms = esp_timer_get_time() / 1000 - last_activity;
+            if (idle_ms >= WR_NET_OFF_MS) {
+                weread_net_down();
+                if (standby_radio_off()) ESP_LOGI(TAG, "network idle, radio off");
+                last_activity = esp_timer_get_time() / 1000;
+            } else if (idle_ms >= WR_NET_IDLE_MS && weread_net_idle()) {
+                ESP_LOGI(TAG, "network idle, power save");
+            }
         }
     }
 }
@@ -1217,8 +1274,12 @@ bool weread_login_start(void) {
     ensure_started();
     if (!s_task) return false;
     LOCK();
-    bool busy = (s_shared.requests & REQ_LOGIN) != 0 || s_shared.login_url[0] != '\0';
-    if (!busy) s_shared.requests |= REQ_LOGIN;
+    bool busy = s_shared.login_wanted;
+    if (!busy) {
+        s_shared.login_wanted = true;
+        ++s_shared.login_generation;
+        s_shared.requests |= REQ_LOGIN;
+    }
     UNLOCK();
     if (busy) return false;
     wake();
@@ -1227,10 +1288,12 @@ bool weread_login_start(void) {
 
 void weread_login_cancel(void) {
     LOCK();
-    s_shared.cancel_job = true;
+    if (s_shared.active_job == REQ_LOGIN && s_shared.login_url[0]) *weread_net_cancel_flag() = true;
+    if (s_shared.login_wanted && !s_shared.has_session) set_state_locked(WR_STATE_LOGIN, "未登录，请扫码登录");
+    s_shared.login_wanted = false;
+    s_shared.login_url[0] = '\0';
     s_shared.requests &= ~(uint32_t)REQ_LOGIN;
     UNLOCK();
-    *weread_net_cancel_flag() = true;
     wake();
 }
 
@@ -1512,7 +1575,6 @@ void weread_page_enter(void) {
     ensure_store();
     weread_cached_rescan();
     LOCK();
-    s_shared.hold_net = true;
     bool has_session = s_shared.has_session;
     UNLOCK();
     if (!s_shelf && !s_shelf_count) {
@@ -1555,10 +1617,7 @@ void weread_page_enter(void) {
 
 void weread_page_exit(void) {
     if (s_dl.state == WR_JOB_RUNNING) download_stop();
-    LOCK();
-    s_shared.hold_net = false;
-    UNLOCK();
-    wake();
+    weread_login_cancel();
 }
 
 void weread_page_media_lost(void) {

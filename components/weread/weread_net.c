@@ -13,6 +13,7 @@
 #include "weread_net.h"
 
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -53,7 +54,8 @@ static EventGroupHandle_t s_events;
 static volatile bool s_disconnected; ///< 收到过断开事件，等待重连。/ A disconnect arrived and a reconnect is pending.
 static esp_netif_t* s_netif;
 static esp_event_handler_instance_t s_wifi_event, s_ip_event;
-static bool s_wifi_ready, s_started, s_loop_owned, s_up;
+static atomic_bool s_wifi_ready;
+static bool s_started, s_loop_owned, s_up;
 static bool s_ps_saved; ///< 空闲省电已打开。/ Power save is on because the network is idle.
 static uint8_t s_channel; ///< 上次连上的信道，仅作扫描起点。/ Channel of the last connection; only the scan's starting point.
 static esp_http_client_handle_t s_client;
@@ -151,9 +153,24 @@ void weread_net_release_http(void) {
 // Must run on an internal stack: stopping Wi-Fi reads and writes the RF calibration data in flash.
 static void wifi_down(void) {
     weread_net_release_http();
+    s_up = false;
+    s_ps_saved = false;
     if (s_started) {
-        esp_wifi_stop();
+        esp_err_t err = esp_wifi_stop();
+        if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED && err != ESP_ERR_WIFI_NOT_INIT) {
+            ESP_LOGW(TAG, "Wi-Fi stop postponed: %s", esp_err_to_name(err));
+            return;
+        }
         s_started = false;
+    }
+    if (s_wifi_ready) {
+        esp_err_t err = esp_wifi_deinit();
+        if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT) {
+            if (err == ESP_ERR_WIFI_NOT_STOPPED) s_started = true;
+            ESP_LOGW(TAG, "Wi-Fi deinit postponed: %s", esp_err_to_name(err));
+            return;
+        }
+        s_wifi_ready = false;
     }
     if (s_wifi_event) {
         esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, s_wifi_event);
@@ -162,10 +179,6 @@ static void wifi_down(void) {
     if (s_ip_event) {
         esp_event_handler_instance_unregister(IP_EVENT, ESP_EVENT_ANY_ID, s_ip_event);
         s_ip_event = NULL;
-    }
-    if (s_wifi_ready) {
-        esp_wifi_deinit();
-        s_wifi_ready = false;
     }
     if (s_netif) {
         esp_netif_destroy_default_wifi(s_netif);
@@ -176,8 +189,6 @@ static void wifi_down(void) {
         s_loop_owned = false;
     }
     if (s_events) xEventGroupClearBits(s_events, k_bit_got_ip);
-    s_up = false;
-    s_ps_saved = false;
 }
 
 // 空闲时不断开 Wi-Fi，只切到省电：断开重连要一两秒，停止 Wi-Fi 时还偶发卡十秒
@@ -336,7 +347,8 @@ static esp_err_t sync_time(void) {
 }
 
 bool weread_net_is_up(void) {
-    return s_up;
+    // 停止超时仍持有驱动；后台会继续尝试释放。/ Keep ownership visible until teardown succeeds so the worker can retry.
+    return s_wifi_ready;
 }
 
 volatile bool* weread_net_cancel_flag(void) {
@@ -344,11 +356,11 @@ volatile bool* weread_net_cancel_flag(void) {
 }
 
 esp_err_t weread_net_up(void) {
-    if (s_up && !(xEventGroupGetBits(s_events) & k_bit_got_ip)) {
-        // 路由器短暂断开后旧连接已经失效；重试必须重新关联并取得地址。
-        // The previous link is stale after an outage. A retry must reassociate and reacquire an address.
+    if (s_wifi_ready && (!s_up || !(xEventGroupGetBits(s_events) & k_bit_got_ip))) {
+        // 断线或上次没有完全停止时，先收完旧驱动再重新连接。/ Finish a partial teardown or drop a stale link before reconnecting.
         weread_net_down();
-        if (s_up || cancelled()) return ESP_ERR_INVALID_STATE;
+        if (s_wifi_ready) return ESP_FAIL;
+        if (cancelled()) return ESP_ERR_TIMEOUT;
     }
     if (s_up) {
         if (s_ps_saved) {

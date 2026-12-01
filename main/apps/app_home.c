@@ -54,7 +54,7 @@ static EpdRect s_dm_rect;
 static bool s_have_dm;
 
 static const char* charge_text(const pmu_snapshot_t* s) {
-    if (!s->status_ok) return "未读到 No data";
+    if (!s->present || !s->status_ok) return "未读到 No data";
     switch (s->charge_state) {
         case PMU_CHARGE_NOT_CHARGING: return "未充电 Idle";
         case PMU_CHARGE_CHARGING: return "充电中 Charging";
@@ -65,12 +65,16 @@ static const char* charge_text(const pmu_snapshot_t* s) {
 }
 
 static void fmt_battery(char* buf, size_t n, const pmu_snapshot_t* s) {
-    if (!s->status_ok) {
+    if (!s->present || !s->status_ok) {
         snprintf(buf, n, "未读到 No data");
         return;
     }
-    snprintf(buf, n, "%u.%03u V　%u%%",
-             s->battery_mv / 1000, s->battery_mv % 1000, s->soc_permille / 10);
+    char voltage[16] = "-- V", percent[8] = "--%";
+    if (s->flags & PMU_STATUS_BATTERY_VALID)
+        snprintf(voltage, sizeof(voltage), "%u.%03u V", s->battery_mv / 1000, s->battery_mv % 1000);
+    if (s->soc_permille <= 1000)
+        snprintf(percent, sizeof(percent), "%u%%", (s->soc_permille + 5u) / 10u);
+    snprintf(buf, n, "%s　%s", voltage, percent);
 }
 
 static void fmt_mac_code(char* code, size_t n) {

@@ -190,14 +190,15 @@ static void draw_page(uint8_t* framebuffer, const read_pico_status_t* status) {
     const char* soc = none;
     const char* chg = none;
     const char* led = none;
-    if (pmu->status_ok) {
-        snprintf(
-            line, sizeof(line), "%u.%03u V",
-            pmu->battery_mv / 1000, pmu->battery_mv % 1000
-        );
-        snprintf(aux, sizeof(aux), "%u%%", pmu->soc_permille / 10);
-        volt = line;
-        soc = aux;
+    if (pmu->present && pmu->status_ok) {
+        if (pmu->flags & PMU_STATUS_BATTERY_VALID) {
+            snprintf(line, sizeof(line), "%u.%03u V", pmu->battery_mv / 1000, pmu->battery_mv % 1000);
+            volt = line;
+        }
+        if (pmu->soc_permille <= 1000) {
+            snprintf(aux, sizeof(aux), "%u%%", (pmu->soc_permille + 5u) / 10u);
+            soc = aux;
+        }
         chg = charge_text(pmu);
         led = led_text(pmu);
     }

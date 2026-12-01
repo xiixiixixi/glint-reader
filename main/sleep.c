@@ -114,20 +114,32 @@ static bool standby_wait_key(void) {
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "standby: wait power key on GPIO%d", READ_PICO_IOE_INT_GPIO);
         unsigned retries = 0;
+        unsigned other_wakes = 0;
+        unsigned fast_wakes = 0;
+        int64_t slept_us = 0;
+        const int64_t started_us = esp_timer_get_time();
         // 锁屏刷新期间的唤醒键可能已排队。/ A wake press may already be queued during the lock refresh.
         woke = read_pico_pmu_take_key_wakeup();
         while (!woke) {
+            const int64_t before_sleep_us = esp_timer_get_time();
             err = esp_light_sleep_start();
+            const int64_t elapsed_us = esp_timer_get_time() - before_sleep_us;
+            if (err == ESP_OK) slept_us += elapsed_us;
             read_pico_clear_ioe_int();
             woke = read_pico_pmu_take_key_wakeup();
             if (woke) break;
             if (err == ESP_OK) {
+                ++other_wakes;
+                fast_wakes = elapsed_us < 100000 ? fast_wakes + 1 : 0;
+                if (fast_wakes == 8) ESP_LOGW(TAG, "standby: 8 rapid wakes without a key");
                 retries = 0;
             } else if (++retries >= STANDBY_RETRIES) {
                 break;
             }
             vTaskDelay(pdMS_TO_TICKS(20));
         }
+        ESP_LOGI(TAG, "standby: elapsed=%lld ms asleep=%lld ms non-key wakes=%u",
+                 (esp_timer_get_time() - started_us) / 1000, slept_us / 1000, other_wakes);
     }
     gpio_wakeup_disable((gpio_num_t)READ_PICO_IOE_INT_GPIO);
     periph_resume();

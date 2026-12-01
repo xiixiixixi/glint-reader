@@ -51,7 +51,8 @@ unit = r'''
 #define MALLOC_CAP_8BIT 2
 #define ESP_LOGI(...) ((void)0)
 typedef int esp_err_t;
-typedef struct {int leaf;bool request_home, request_return, returning;} app_ctx_t;
+typedef struct {int leaf;bool request_home, request_return, returning;int64_t now_ms;} app_ctx_t;
+static bool ui_battery_refresh(int64_t now_ms){(void)now_ms;return false;}
 typedef enum {APP_REDRAW_PAGE,APP_REDRAW_AREA,APP_REDRAW_NONE,APP_REDRAW_FULL} app_redraw_t;
 typedef struct {int x,y,width,height;} EpdRect;
 static bool ui_rect_hit(EpdRect r,int x,int y){return x>=r.x&&x<r.x+r.width&&y>=r.y&&y<r.y+r.height;}

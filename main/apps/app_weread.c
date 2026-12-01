@@ -3,15 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * 微信读书页：扫码登录、云书架、整本下载到卡上，再用原厂阅读器阅读。
- * 进度与时长由原厂阅读器里的钩子自动上传；本页停留期间保持联网，离页后空闲即断。
+ * 进度与时长由原厂阅读器里的钩子自动上传；联网任务空闲后断开。
  *
  * 本页只负责显示与操作，联网、计时、落盘都在 weread 组件里：后台任务联网，
  * 界面线程（本页的 tick）把取回的章节写进卡。
  *
  * WeRead page: QR login, cloud shelf and whole-book download to the card, then
  * reading with the stock reader. Progress and time upload automatically from
- * the reader hooks; the network stays up while this page is shown and drops
- * when idle after leaving.
+ * the reader hooks. The network disconnects after the last job has been idle.
  *
  * This page only displays and handles input. Networking, time tracking and
  * card writes live in the weread component: the worker task does networking
@@ -70,7 +69,6 @@ static bool s_login_wanted; ///< 用户想要登录：进页默认是，取消�
 static bool s_qr_ready; ///< 当前登录链接的二维码已编码。/ The QR for the current login link is encoded.
 static char s_qr_url[192];
 static int s_qr_seconds;
-static int64_t s_qr_poll_ms;
 static int64_t s_dl_draw_ms;
 static wr_download_t s_dl;
 static char s_notice[176]; ///< 盖在当前视图上的提示；空串表示没有。/ A notice over the current view; empty when none.
@@ -539,7 +537,6 @@ static app_redraw_t action(app_ctx_t* ctx, int id) {
             }
             s_qr_ready = false;
             s_qr_url[0] = '\0';
-            s_qr_poll_ms = ctx->now_ms;
             return APP_REDRAW_PAGE;
         case CTL_DL_PRIMARY:
             if (s_dl.state == WR_JOB_RUNNING) {
@@ -590,7 +587,6 @@ static void on_enter(app_ctx_t* ctx) {
     s_qr_ready = false;
     s_qr_url[0] = '\0';
     s_qr_seconds = -1;
-    s_qr_poll_ms = ctx->now_ms;
     s_login_wanted = true;
     s_dl.state = WR_JOB_NONE;
     s_notice[0] = '\0';
@@ -625,15 +621,19 @@ static void on_media_lost(app_ctx_t* ctx) {
     ctx->leaf = 0;
 }
 
+static bool has_active_io(void) {
+    // 取章和写卡收尾都完成后，书架才开始空闲计时。/ Count down to standby only after fetching and saving the whole download.
+    return s_dl.state == WR_JOB_RUNNING;
+}
+
 static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (ctx->consumed) return APP_REDRAW_NONE;
     bool changed = weread_page_tick();
     // 书架或已下载表可能变了。/ The shelf or the downloaded table may have changed.
     if (changed) s_visible_dirty = true;
 
-    // 下载进行中不空闲休眠：长书要下十几分钟。/ No idle sleep while a download runs: a long book takes many minutes.
+    wr_job_state_t previous_download = s_dl.state;
     weread_download_info(&s_dl);
-    if (s_dl.state == WR_JOB_RUNNING) app_lock_ignore_for(15000);
 
     // 登录在页面打开期间失效（例如过夜后会话作废且续不上）：自动回到扫码登录。
     // The login expired while the page was open (for example overnight, when renewal fails):
@@ -643,6 +643,7 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
         s_qr_ready = false;
         s_qr_url[0] = '\0';
         s_login_wanted = true;
+        weread_login_start();
         return APP_REDRAW_PAGE;
     }
 
@@ -662,22 +663,10 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
                 s_qr_seconds = left;
                 return APP_REDRAW_PAGE;
             }
-        } else {
-            if (s_qr_ready) {
-                s_qr_ready = false;
-                s_qr_url[0] = '\0';
-                return APP_REDRAW_PAGE;
-            }
-            // 想登录却没有二维码（后台刚退出上一轮、二维码过期）：隔两秒再发起；
-            // 没保存 WiFi 或网络出错时停下等用户处理。
-            // Wanting to log in without a QR (the worker is leaving the last round, or the QR expired):
-            // start again every two seconds; stop for missing Wi-Fi or network errors and wait for the user.
-            if (s_login_wanted && !weread_has_session() && ctx->now_ms - s_qr_poll_ms >= 2000 &&
-                (weread_state() == WR_STATE_LOGIN || weread_state() == WR_STATE_EXPIRED ||
-                 weread_state() == WR_STATE_OFF)) {
-                s_qr_poll_ms = ctx->now_ms;
-                weread_login_start();
-            }
+        } else if (s_qr_ready) {
+            s_qr_ready = false;
+            s_qr_url[0] = '\0';
+            return APP_REDRAW_PAGE;
         }
         if (weread_has_session()) {
             s_view = VIEW_SHELF;
@@ -690,18 +679,15 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
 
     // 下载视图：进行中每 1.5 秒局部刷新进度，结束时整页重画。
     // Download view: partial progress refresh every 1.5 seconds while running, a full redraw when it ends.
-    if (s_view == VIEW_DOWNLOAD) {
-        wr_job_state_t before = s_dl.state;
-        if (weread_download_info(&s_dl)) {
-            if (s_dl.state == WR_JOB_RUNNING) {
-                if (!changed || ctx->now_ms - s_dl_draw_ms < DL_REDRAW_MS) return APP_REDRAW_NONE;
-                s_dl_draw_ms = ctx->now_ms;
-                render(ctx, ctx->fb);
-                s_area = (EpdRect){UI_MARGIN, UI_CONTENT_TOP, ui_content_width(), 520};
-                return APP_REDRAW_AREA;
-            }
-            if (before != s_dl.state) return APP_REDRAW_PAGE;
+    if (s_view == VIEW_DOWNLOAD && s_dl.state != WR_JOB_NONE) {
+        if (s_dl.state == WR_JOB_RUNNING) {
+            if (!changed || ctx->now_ms - s_dl_draw_ms < DL_REDRAW_MS) return APP_REDRAW_NONE;
+            s_dl_draw_ms = ctx->now_ms;
+            render(ctx, ctx->fb);
+            s_area = (EpdRect){UI_MARGIN, UI_CONTENT_TOP, ui_content_width(), 520};
+            return APP_REDRAW_AREA;
         }
+        if (previous_download != s_dl.state) return APP_REDRAW_PAGE;
     }
     return changed ? APP_REDRAW_PAGE : APP_REDRAW_NONE;
 }
@@ -747,8 +733,7 @@ const app_desc_t app_weread = {
     .title = "微信读书 WeRead",
     .detail = "扫码登录，书架下载阅读，同步进度与时长",
     .enter_full = true,
-    // 停留期间保持联网，不能被空闲锁屏掐断。/ Networking stays up here, so idle lock must not cut it off.
-    .blocks_idle_sleep = true,
+    .has_active_io = has_active_io,
     .on_enter = on_enter,
     .on_exit = weread_on_exit,
     .on_media_lost = on_media_lost,
