@@ -29,6 +29,8 @@ jobs:
       - name: Check reading sync and system updates
         shell: bash
         run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends pkg-config libssl-dev
           make -C components/weread/host test
           python3 tools/book_ui_host_test.py
           bash tools/run_system_update_host_tests.sh
