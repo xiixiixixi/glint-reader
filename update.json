@@ -1,6 +1,6 @@
 {
   "board": "read-pico-esp32s3",
-  "version": "v0.3.0",
-  "size": 3292256,
-  "sha256": "46cdb7c157996620c8900e9b3d4dd418c8633b75f358522aacc0dec9ff694097"
+  "version": "v0.3.1",
+  "size": 3293376,
+  "sha256": "f977e166d475c12a27e9ca94145a8cce219c8ade3daa074d5a4058285e0aa290"
 }
