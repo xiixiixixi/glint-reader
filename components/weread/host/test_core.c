@@ -646,7 +646,7 @@ static struct {
     bool txt;
     bool always_empty;
     char shelf_body[128];
-    char changed_skey[64];
+    char changed_skey[WR_COOKIE_MAX];
     int changed_calls;
     int clock;
     int login_polls;
@@ -1167,7 +1167,7 @@ static void test_store(void) {
     CHECK(wr_pending_load(&reloaded, pending_path) == WR_OK && reloaded.slots[0].seconds == 0 && reloaded.slots[1].seconds == 0);
     CHECK(reloaded.confirmed_seconds == 48 && reloaded.unconfirmed_seconds == 2);
     // FAT 换名中断后，仍可载入上一份完整列表。/ An interrupted FAT replacement can load the previous full queue.
-    char previous[WR_PATH_MAX + 5];
+    char previous[sizeof(pending_path) + sizeof(".prev") - 1];
     snprintf(previous, sizeof(previous), "%s.prev", pending_path);
     CHECK(rename(pending_path, previous) == 0);
     CHECK(wr_pending_load(&reloaded, pending_path) == WR_OK && reloaded.confirmed_seconds == 48);
