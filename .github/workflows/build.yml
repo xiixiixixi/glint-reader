@@ -26,17 +26,33 @@ jobs:
           idf.py -DSDKCONFIG_DEFAULTS=sdkconfig.ci set-target esp32s3
           idf.py -DSDKCONFIG_DEFAULTS=sdkconfig.ci build
 
-      - name: Check reading sync and system updates
-        shell: bash
-        run: |
-          apt-get update -qq
-          apt-get install -y --no-install-recommends pkg-config libssl-dev
-          make -C components/weread/host test
-          python3 tools/book_ui_host_test.py
-          bash tools/run_system_update_host_tests.sh
+      - name: Share the JSON parser from the firmware build
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-cjson
+          path: |
+            managed_components/espressif__cjson/cJSON/cJSON.c
+            managed_components/espressif__cjson/cJSON/cJSON.h
+          if-no-files-found: error
+          retention-days: 1
 
       - name: size
         shell: bash
         run: |
           . $IDF_PATH/export.sh
           idf.py size
+
+  host-tests:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-cjson
+          path: managed_components/espressif__cjson/cJSON
+      - name: Check reading sync and system updates
+        run: |
+          make -C components/weread/host test
+          python3 tools/book_ui_host_test.py
+          bash tools/run_system_update_host_tests.sh
