@@ -22,8 +22,18 @@ $(BUILD):
 $(BUILD)/test_core: test_core.c $(FLOW) $(CORE) test_vectors.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_core.c $(FLOW) $(CORE)
 
-test: $(BUILD)/test_core
+# 测试实际界面计时函数，只替换硬件和后台请求。/ Test the real UI clock with hardware and worker requests stubbed.
+$(BUILD)/reader_tick.inc: ../weread_worker.c Makefile | $(BUILD)
+	awk '/^#define WR_(RT_CHUNK|TICK_CLAMP_MS|PERSIST_MS|READER_LOOKUP_MS|CLOUD_REFRESH_MS|STANDBY_WAIT_MS|STANDBY_UPLOAD_GRACE_MS|STANDBY_LOGIN_GRACE_MS) / { print } \
+	     /^(static bool pending_work|static const wr_pending_t\* reader_pending_slot|static bool reader_upload_due|void weread_reader_(tick|close)|void weread_(wait_upload|resume_standby)|static bool prepare_standby|bool weread_prepare_(standby|reader_lock)|bool weread_poll_reader_lock)\(/ { body=1 } \
+	     body { print } /^}/ { body=0 }' $< > $@
+
+$(BUILD)/test_reader_tick: test_reader_tick.c $(BUILD)/reader_tick.inc | $(BUILD)
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(BUILD) -o $@ $<
+
+test: $(BUILD)/test_core $(BUILD)/test_reader_tick
 	$(BUILD)/test_core
+	$(BUILD)/test_reader_tick
 
 cli: $(BUILD)/weread_cli
 

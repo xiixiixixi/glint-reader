@@ -25,7 +25,7 @@ static bool home_on_touch, home_on_tick, home_on_key, start_second;
 static int home_enters, home_renders, rendered_leaf, second_leaf;
 static app_desc_t first, second, third;
 static bool full_tick, lock_due, font_due;
-static bool network_busy, pmu_short;
+static bool network_busy, pmu_short, late_reader_receipt;
 static bool has_network_io(void) { return true; }
 static bool no_network_io(void) { return false; }
 static int standbys, shutdowns, standby_prepares, standby_resumes, upload_waits;
@@ -59,6 +59,13 @@ bool weread_net_is_up(void) {return false;}
 void weread_sync_pump(void) {}
 void weread_wait_upload(uint32_t ms) {assert(ms == WR_UPLOAD_WAIT_MS);upload_waits++;}
 bool weread_prepare_standby(void) {standby_prepares++;lock_due=false;return !network_busy;}
+bool weread_prepare_reader_lock(void) {assert(!upload_waits);return weread_prepare_standby();}
+bool weread_poll_reader_lock(bool user_input) {
+    if (!late_reader_receipt || !standby_prepares) return false;
+    late_reader_receipt = false;
+    network_busy = false;
+    return !user_input;
+}
 void weread_resume_standby(void) {standby_resumes++;}
 void rails_idle_check(int64_t n) {(void)n;}
 bool read_pico_pmu_ready(void) {return lock_due;}
@@ -115,6 +122,7 @@ static void reset(void) {
     media_test=sd_font=saved_sd_font=false;media_lost=builtin_opens=font_opens=probes=0;loss_step=-1;
     memset(mounted_steps,0,sizeof(mounted_steps));
     long_keys=0;
+    late_reader_receipt=false;
     home_on_touch=home_on_tick=home_on_key=start_second=false;
     ++scenarios;
     home_enters=home_renders=0;rendered_leaf=-1;second_leaf=-1;
@@ -207,6 +215,12 @@ int main(void) {
     reset();requested_power=APP_POWER_STANDBY;add(100,400,1,0);run();
     assert(standbys==1&&standby_prepares==1&&standby_resumes==1&&!shutdowns&&!exits&&!upload_waits);
     assert(fulls == 2 && mode == 0 && enters == 1);
+    reset();network_busy=late_reader_receipt=true;requested_power=APP_POWER_STANDBY;
+    add(100,400,1,0);add(0,0,0,0);add(0,0,0,0);run();
+    assert(!standbys&&standby_prepares==1);
+    reset();network_busy=late_reader_receipt=true;time_step=3000000;lock_due=true;
+    add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
+    assert(standbys==1&&standby_prepares==2&&standby_resumes==1);
     reset();first.blocks_idle_sleep=true;requested_power=APP_POWER_STANDBY;add(100,400,1,0);run();
     assert(standbys==1&&enters==2&&exits==1&&standby_resumes==1);
     reset();first.has_active_io=has_network_io;requested_power=APP_POWER_STANDBY;add(100,400,1,0);run();

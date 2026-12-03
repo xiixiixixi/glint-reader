@@ -204,6 +204,12 @@ bool weread_transfer_radio_acquire(void);
 void weread_transfer_radio_release(void);
 /// 保存进度并停用网络，成功才可休眠。/ Checkpoint reading and stop the radio before standby.
 bool weread_prepare_standby(void);
+/// 普通锁屏前给已联网的待传记录一次短暂的发送机会，再停用网络。
+/// Offer pending records a short upload window on a live connection before parking for a normal lock.
+bool weread_prepare_reader_lock(void);
+/// 慢回执结清后继续锁屏；显式用户操作可撤回本次锁屏。
+/// Finish a deferred lock once the radio parks; fresh user input withdraws the lock.
+bool weread_poll_reader_lock(bool user_input);
 /// 休眠结束后恢复后台任务。/ Release the worker after waking.
 void weread_resume_standby(void);
 /// 当前打开的是微信读书的书。/ The open book is a WeRead download.

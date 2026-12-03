@@ -39,6 +39,8 @@ bool weread_net_idle(void);
 /// 另一个站点握手前释放旧的 TLS 缓冲。/ Release cached TLS buffers before connecting to another host.
 void weread_net_release_http(void);
 bool weread_net_is_up(void);
+/// 微信读书自己的连接已取得地址。/ The WeRead station has a live IP lease.
+bool weread_net_has_ip(void);
 
 /// 取消标志的地址：后台任务置 true 后，连接等待与传输在下一个检查点以 WR_ERR_CANCEL 退出。
 /// Address of the cancel flag: once the worker sets it, connection waits and transports exit with WR_ERR_CANCEL at the next checkpoint.

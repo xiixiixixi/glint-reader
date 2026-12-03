@@ -46,7 +46,6 @@ typedef struct {
     char cloud_today[DURATION_CAP];
     char confirmed[DURATION_CAP];
     char pending[DURATION_CAP];
-    char unconfirmed[DURATION_CAP];
     const char* sync_status;
     char new_version[32];
 } home_snapshot_t;
@@ -93,7 +92,6 @@ static const char* sync_status(const weread_sync_stats_t* sync) {
     if (sync->pending_position && sync->pending_seconds) return "位置和时长待传";
     if (sync->pending_position) return "进度待上传";
     if (sync->pending_seconds) return "时长待上传";
-    if (sync->unconfirmed_seconds) return "回执不明";
     return "无待上传";
 }
 
@@ -128,9 +126,8 @@ static bool refresh_stats(app_ctx_t* ctx) {
     s_stats_checked_ms = ctx->now_ms;
 
     if (weread_sync_stats(&sync)) {
-        format_duration(next.confirmed, sync.confirmed_seconds, "暂无回执");
+        format_duration(next.confirmed, sync.confirmed_seconds, NULL);
         format_duration(next.pending, sync.pending_seconds, NULL);
-        if (sync.unconfirmed_seconds) format_duration(next.unconfirmed, sync.unconfirmed_seconds, NULL);
         next.sync_status = sync_status(&sync);
     } else {
         format_duration(next.confirmed, 0, "—");
@@ -144,7 +141,6 @@ static bool refresh_stats(app_ctx_t* ctx) {
     const bool changed = strcmp(next.cloud_today, s_snapshot.cloud_today) != 0
         || strcmp(next.confirmed, s_snapshot.confirmed) != 0
         || strcmp(next.pending, s_snapshot.pending) != 0
-        || strcmp(next.unconfirmed, s_snapshot.unconfirmed) != 0
         || strcmp(next.sync_status, s_snapshot.sync_status) != 0
         || strcmp(next.new_version, s_snapshot.new_version) != 0;
     s_snapshot = next;
@@ -185,14 +181,8 @@ static void draw_reading_card(uint8_t* fb, EpdRect card) {
     ui_text_vc(fb, right, sync_top + 35, STAT_LABEL_PX, s_snapshot.sync_status, EPD_DRAW_ALIGN_RIGHT, false);
     epd_fill_rect((EpdRect){left, sync_top + 61, right - left, 1}, RULE_GRAY, fb);
 
-    const int column = (right - left) / 3;
-    const bool awaiting_receipt = s_snapshot.unconfirmed[0] != '\0';
     draw_stat(fb, left, label_y, value_y, SYNC_VALUE_PX, "已上传", s_snapshot.confirmed);
-    draw_stat(fb, awaiting_receipt ? left + column : middle + 22, label_y, value_y,
-              SYNC_VALUE_PX, "待上传", s_snapshot.pending);
-    if (awaiting_receipt) {
-        draw_stat(fb, left + 2 * column, label_y, value_y, SYNC_VALUE_PX, "未确认", s_snapshot.unconfirmed);
-    }
+    draw_stat(fb, middle + 22, label_y, value_y, SYNC_VALUE_PX, "待上传", s_snapshot.pending);
 }
 
 static void render(app_ctx_t* ctx, uint8_t* fb) {

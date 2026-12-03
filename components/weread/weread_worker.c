@@ -71,12 +71,13 @@
 #define WR_NET_OFF_MS 60000
 #define WR_SLEEP_JUMP_MS 3000
 #define WR_STANDBY_WAIT_MS 3000
+#define WR_STANDBY_UPLOAD_GRACE_MS 1500
 #define WR_STANDBY_LOGIN_GRACE_MS 350
 #define WR_LOGIN_TIMEOUT_MS (240 * 1000)
 #define WR_RT_CHUNK 30 ///< 每次上报的阅读秒数上限，与网页端 30 秒一报的节奏一致。
                       ///< Reading seconds per report, matching the web reader's 30-second cadence.
 #define WR_PERSIST_MS 15000
-#define WR_READ_FLUSH_MS (10 * 60 * 1000)
+#define WR_READER_LOOKUP_MS (10 * 60 * 1000)
 #define WR_CLOUD_REFRESH_MS (5 * 60 * 1000)
 #define WR_CLOUD_RETRY_MS (60 * 1000)
 #define WR_CLOUD_POST_MIN_MS 10000
@@ -204,17 +205,20 @@ static int s_batch_slot[WR_PENDING_SLOTS];
 static bool s_batch_more;
 static int s_next_batch_slot;
 static int64_t s_next_retry_ms;
+static int64_t s_upload_backoff_ms;
 static uint32_t s_store_generation;
 static uint32_t s_flush_generation;
 static bool s_store_readable;
 static bool s_flush_in_progress;
 static bool s_flush_again;
+static bool s_reader_lock_deferred;
 static struct {
     bool active;
     wr_index_t index;
     int64_t last_tick_ms;
     int64_t last_persist_ms;
-    int64_t last_flush_ms;
+    int64_t last_lookup_ms;
+    int pending_slot;
     int64_t retry_cloud_ms;
     uint32_t accumulate_ms;
     uint32_t unsaved_seconds;
@@ -295,12 +299,9 @@ static bool queue_cloud_today(void) {
 
 // 读到上传回执后提早更新；短间隔合并到首页下一次轮询。
 // Advance the refresh after a confirmed upload; the next home poll combines closely spaced receipts.
-static bool cloud_after_upload(void) {
-    if (!s_shared.cloud_last_ms) return queue_cloud_today();
+static void cloud_after_upload(void) {
     const int64_t earliest = s_shared.cloud_last_ms + WR_CLOUD_POST_MIN_MS;
-    if (esp_timer_get_time() / 1000 >= earliest) return queue_cloud_today();
     if (earliest < s_shared.cloud_next_ms) s_shared.cloud_next_ms = earliest;
-    return false;
 }
 
 static void fail_state(wr_err_t err, const char* what) {
@@ -489,7 +490,7 @@ static wr_err_t upload_slot(const wr_pending_t* slot, wr_flush_receipts_t* recei
     if (slot->position_dirty && !job_cancelled()) {
         wr_err_t verified = use_cloud ? WR_OK : verify_position(slot, uid);
         receipts->position[i] = verified == WR_OK;
-        if (err == WR_OK) err = verified;
+        if (verified != WR_OK && (err == WR_OK || err == WR_ERR_UNCERTAIN)) err = verified;
     }
     return err;
 }
@@ -514,12 +515,15 @@ static void do_flush(void) {
             if (!slot->in_use || (!slot->seconds && !slot->position_dirty)) continue;
             wr_err_t err = upload_slot(slot, &receipts, i);
             if (err == WR_OK) continue;
-            final = err;
+            // 保留需要用户处理的错误；单次时长回执不明仅写日志。
+            // Keep actionable errors visible even if a later time receipt is ambiguous.
+            if (final == WR_OK || err != WR_ERR_UNCERTAIN) final = err;
             // 需要重新登录或网络断了就停，剩下的留给下次。
             // Stop on a login or network failure; the rest waits for the next round.
             if (err == WR_ERR_NET || err == WR_ERR_AUTH || err == WR_ERR_CANCEL || err == WR_ERR_IO) break;
         }
         if (final == WR_OK) set_state(WR_STATE_READY, "进度已上传");
+        else if (final == WR_ERR_UNCERTAIN) set_state(WR_STATE_READY, "");
         else if (final != WR_ERR_CANCEL) fail_state(final, "上传失败，稍后重试");
     } else {
         final = job_cancelled() ? WR_ERR_CANCEL : WR_ERR_NET;
@@ -530,9 +534,8 @@ static void do_flush(void) {
     s_shared.settle_fresh = true;
     s_shared.flush_done = seq;
     ++s_shared.version;
-    bool cloud_queued = receipts.confirmed && cloud_after_upload();
+    if (receipts.confirmed) cloud_after_upload();
     UNLOCK();
-    if (cloud_queued) wake();
     ESP_LOGI(TAG, "flush %u done: %s", (unsigned)seq, wr_strerror(final));
 }
 
@@ -1027,6 +1030,10 @@ static bool ensure_store(void) {
         s_store_loaded = wr_pending_account_path(WR_CARD_DIR, s_initial_account, account, path) &&
                          wr_pending_load(&s_store, path) == WR_OK;
         s_store_readable = s_store_loaded;
+        if (s_store_loaded && s_store.unconfirmed_seconds) {
+            ESP_LOGI(TAG, "restored sync totals: %" PRIu64 " seconds confirmed, %" PRIu64 " seconds unconfirmed",
+                     s_store.confirmed_seconds, s_store.unconfirmed_seconds);
+        }
     }
     return s_store_loaded;
 }
@@ -1071,6 +1078,7 @@ static void apply_settle(int64_t followup_deadline_ms) {
     uint32_t done = s_shared.flush_done;
     UNLOCK();
     if (fresh && ensure_store() && s_store_generation == s_flush_generation && !strcmp(s_store_account, s_flush_account)) {
+        s_upload_backoff_ms = receipts.complete ? 0 : esp_timer_get_time() / 1000 + WR_CLOUD_RETRY_MS;
         for (int i = 0; i < WR_PENDING_SLOTS; ++i) {
             const wr_pending_t* claimed = &s_shared.pending.slots[i];
             if (claimed->in_use && receipts.position[i]) {
@@ -1094,11 +1102,14 @@ static void apply_settle(int64_t followup_deadline_ms) {
 }
 
 // 表里是否还有没传完的进度或时长。/ Whether the table still holds unreported progress or time.
-static bool pending_work(void) {
+static bool pending_work(bool keep_reader_tail) {
     if (!ensure_store()) return false;
     for (int i = 0; i < wr_pending_capacity(&s_store); ++i) {
         const wr_pending_t* slot = wr_pending_at(&s_store, i);
-        if (slot && (slot->seconds || slot->inflight || slot->position_dirty)) return true;
+        if (!slot) continue;
+        if (slot->position_dirty || slot->inflight) return true;
+        if (slot->seconds && (!keep_reader_tail || slot->seconds >= WR_RT_CHUNK ||
+            strcmp(slot->book_id, s_reader.index.info.book_id))) return true;
     }
     return false;
 }
@@ -1106,7 +1117,7 @@ static bool pending_work(void) {
 // 发起一轮上传：先把待传秒数领取到在途并落盘，再通知后台。
 // Start an upload round: claim the pending seconds into in-flight and save, then notify the worker.
 static void weread_reader_flush_now(void) {
-    if (!s_task || !weread_has_session() || !pending_work() || !s_store_account[0]) return;
+    if (!s_task || !weread_has_session() || !pending_work(false) || !s_store_account[0]) return;
     LOCK();
     const bool standing_by = s_shared.standby != STANDBY_RUNNING;
     UNLOCK();
@@ -1151,24 +1162,23 @@ static uint32_t stamp_s(void) {
 
 // 把内存里的阅读时长与位置写进待上传表并落盘。
 // Write the in-memory reading time and position into the pending table and save.
-static void persist_reader(bool position_changed) {
-    if (!s_reader.position_valid) return;
+static bool persist_reader(bool position_changed) {
+    if (!s_reader.position_valid) return false;
     s_reader.last_persist_ms = esp_timer_get_time() / 1000;
-    if (!ensure_store()) return;
+    if (!ensure_store()) return false;
     wr_err_t err = wr_pending_update_choice(&s_store, &s_reader.position, s_reader.index.info.book_id,
                                          s_reader.index.info.title, s_reader.index.info.psvts,
                                          s_reader.unsaved_seconds, position_changed, s_reader.changed_at, s_reader.rejected_remote);
     s_store_readable = err == WR_OK;
     // 写盘失败时本次增量已在内存队列，满表时尚未写入。/ Failed writes retain the delta in memory; a full table did not take it.
-    if (err != WR_OK && err != WR_ERR_IO) return;
+    if (err != WR_OK && err != WR_ERR_IO) return false;
     s_reader.unsaved_seconds = 0;
     if (position_changed) s_reader.position_dirty = false;
+    return err == WR_OK;
 }
 
-void weread_reader_sync_refresh(void) {
-    if (!s_task || !s_reader.active) return;
+static void request_reader_cloud(void) {
     s_reader.retry_cloud_ms = esp_timer_get_time() / 1000 + WR_CLOUD_REFRESH_MS;
-    if (s_reader.unsaved_seconds || s_reader.position_dirty) persist_reader(s_reader.position_dirty);
     LOCK();
     if (s_shared.lookup_state != WR_RESUME_LOADING) {
         ++s_shared.lookup_generation;
@@ -1178,6 +1188,12 @@ void weread_reader_sync_refresh(void) {
     }
     UNLOCK();
     wake();
+}
+
+void weread_reader_sync_refresh(void) {
+    if (!s_task || !s_reader.active) return;
+    if (s_reader.unsaved_seconds || s_reader.position_dirty) persist_reader(s_reader.position_dirty);
+    request_reader_cloud();
     weread_reader_flush_now();
 }
 
@@ -1241,6 +1257,21 @@ void weread_reader_keep_local(void) {
     weread_reader_flush_now();
 }
 
+static const wr_pending_t* reader_pending_slot(void) {
+    if (!s_store_loaded) return NULL;
+    const char* book_id = s_reader.index.info.book_id;
+    const wr_pending_t* cached = wr_pending_at(&s_store, s_reader.pending_slot);
+    if (cached && !strcmp(cached->book_id, book_id)) return cached;
+    for (int i = 0; i < wr_pending_capacity(&s_store); ++i) {
+        const wr_pending_t* slot = wr_pending_at(&s_store, i);
+        if (slot && !strcmp(slot->book_id, book_id)) {
+            s_reader.pending_slot = i;
+            return slot;
+        }
+    }
+    return NULL;
+}
+
 bool weread_reader_open(const char* txt_path, uint32_t txt_size) {
     weread_reader_close();
     if (!txt_path || !txt_path[0]) return false;
@@ -1256,14 +1287,10 @@ bool weread_reader_open(const char* txt_path, uint32_t txt_size) {
     memset(&s_reader, 0, sizeof(s_reader));
     s_reader.active = true;
     s_reader.index = index;
-    if (ensure_store()) {
-        for (int i = 0; i < wr_pending_capacity(&s_store); ++i) {
-            const wr_pending_t* slot = wr_pending_at(&s_store, i);
-            if (slot && !strcmp(slot->book_id, index.info.book_id)) {
-                s_reader.changed_at = slot->updated_s;
-                s_reader.rejected_remote = slot->rejected_remote;
-            }
-        }
+    const wr_pending_t* slot = ensure_store() ? reader_pending_slot() : NULL;
+    if (slot) {
+        s_reader.changed_at = slot->updated_s;
+        s_reader.rejected_remote = slot->rejected_remote;
     }
     weread_reader_sync_refresh();
     s_reader.position_valid = false;
@@ -1273,39 +1300,63 @@ bool weread_reader_open(const char* txt_path, uint32_t txt_size) {
     int64_t now = esp_timer_get_time() / 1000;
     s_reader.last_tick_ms = now;
     s_reader.last_persist_ms = now;
-    s_reader.last_flush_ms = now;
+    s_reader.last_lookup_ms = now;
     return true;
+}
+
+// 已落卡与尚未落卡的秒数一起计，不会因翻页保存而重新计时。
+// Count persisted and unsaved seconds together so a page turn cannot restart the interval.
+static bool reader_upload_due(int64_t now_ms) {
+    if (s_flush_in_progress || now_ms < s_upload_backoff_ms || !s_reader.position_valid || !weread_has_session())
+        return false;
+    const wr_pending_t* slot = reader_pending_slot();
+    return (uint64_t)s_reader.unsaved_seconds + (slot ? slot->seconds : 0) >= WR_RT_CHUNK;
 }
 
 void weread_reader_tick(int64_t now_ms, bool reading) {
     if (!s_task) return;
+    if (s_reader_lock_deferred) {
+        s_reader.last_tick_ms = now_ms;
+        return;
+    }
     apply_settle(INT64_MAX);
     if (!s_reader.active) return;
     // 只把连续的短间隔计入阅读；卡顿或休眠造成的长间隔不算。
     // Only continuous short intervals count as reading; long gaps from stalls or sleep do not.
     int64_t delta = now_ms - s_reader.last_tick_ms;
     s_reader.last_tick_ms = now_ms;
+    bool upload = false;
     if (reading && delta > 0 && delta < WR_TICK_CLAMP_MS) {
         s_reader.accumulate_ms += (uint32_t)delta;
         if (s_reader.accumulate_ms >= 1000) {
             s_reader.unsaved_seconds += s_reader.accumulate_ms / 1000;
             s_reader.accumulate_ms %= 1000;
+            upload = reader_upload_due(now_ms);
         }
     } else {
         s_reader.accumulate_ms = 0;
     }
-    if ((s_reader.unsaved_seconds || s_reader.position_dirty) && now_ms - s_reader.last_persist_ms >= WR_PERSIST_MS)
-        persist_reader(s_reader.position_dirty);
-    if (now_ms - s_reader.last_flush_ms >= WR_READ_FLUSH_MS) {
-        s_reader.last_flush_ms = now_ms;
-        weread_reader_sync_refresh();
+    if ((s_reader.unsaved_seconds || s_reader.position_dirty) &&
+        (upload || now_ms - s_reader.last_persist_ms >= WR_PERSIST_MS)) {
+        if (!persist_reader(s_reader.position_dirty) && upload) {
+            s_upload_backoff_ms = now_ms + WR_PERSIST_MS;
+            upload = false;
+        }
+    }
+    bool recheck_cloud = now_ms - s_reader.last_lookup_ms >= WR_READER_LOOKUP_MS;
+    if (recheck_cloud) {
+        s_reader.last_lookup_ms = now_ms;
     } else if (reading && now_ms >= s_reader.retry_cloud_ms) {
         s_reader.retry_cloud_ms = now_ms + WR_CLOUD_REFRESH_MS;
         LOCK();
-        bool retry = s_shared.lookup_state == WR_RESUME_OFFLINE && s_shared.has_session;
+        recheck_cloud = s_shared.lookup_state == WR_RESUME_OFFLINE && s_shared.has_session;
         UNLOCK();
-        if (retry) weread_reader_sync_refresh();
     }
+    if (recheck_cloud) request_reader_cloud();
+    // 慢速核对也重试积压的位置，和同一时刻的时长上传合并。
+    // The slower lookup retries queued positions too, sharing any upload due on this tick.
+    if (upload || (recheck_cloud && !s_flush_in_progress && now_ms >= s_upload_backoff_ms && pending_work(true)))
+        weread_reader_flush_now();
 }
 
 void weread_reader_position(uint32_t chapter_offset, uint32_t byte_off) {
@@ -1355,9 +1406,8 @@ void weread_reader_close(void) {
     weread_reader_flush_now();
 }
 
-// 锁屏或关机前由主循环调用：把在途上传等完，最多 ms 毫秒。等不完的那部分在途秒数不再重传。
-// Called by the main loop before locking or powering down: wait for the in-flight upload for at most
-// ms. Whatever is still in flight after that is not reported again.
+// 等待期间继续结算每笔回执，等待超时本身不改变上传结果。
+// Keep servicing receipts while waiting; the wait deadline does not settle any seconds.
 void weread_wait_upload(uint32_t ms) {
     if (!s_task) return;
     int64_t deadline = esp_timer_get_time() / 1000 + ms;
@@ -1370,6 +1420,7 @@ void weread_wait_upload(uint32_t ms) {
 
 void weread_resume_standby(void) {
     if (!s_task) return;
+    s_reader_lock_deferred = false;
     int64_t now = esp_timer_get_time() / 1000;
     bool recheck = s_reader.active && now - s_reader.last_tick_ms >= WR_CLOUD_REFRESH_MS;
     if (s_reader.active) s_reader.last_tick_ms = now;
@@ -1417,20 +1468,30 @@ void weread_transfer_radio_release(void) {
     if (claimed && s_task) weread_resume_standby();
 }
 
-bool weread_prepare_standby(void) {
+static bool prepare_standby(bool send_before_lock) {
     if (!s_task) return standby_radio_off();
 
-    // 休眠前保存待传秒数，醒后再上传。/ Save pending seconds before standby and resume uploads after wake.
+    // 先存阅读尾数；已有可用连接时给这一批一点时间，离线时留到唤醒。
+    // Save the reading tail first. Give a connected reader a short send window, deferring offline work to wake.
+    bool saved = true;
+    if (s_reader.active && (s_reader.unsaved_seconds || s_reader.position_dirty)) saved = persist_reader(s_reader.position_dirty);
+    if (send_before_lock && saved && weread_net_has_ip() && esp_timer_get_time() / 1000 >= s_upload_backoff_ms) {
+        if (s_reader.active || !s_flush_in_progress) weread_reader_flush_now();
+        weread_wait_upload(WR_STANDBY_UPLOAD_GRACE_MS);
+    }
     LOCK();
     s_shared.standby = STANDBY_REQUESTED;
+    // 未发出的请求可在醒后继续。已经送出的时长仍等其回执落盘。
+    // Stop before the next request; an already-dispatched time request still journals its receipt.
+    const bool finishing_reader_job = send_before_lock &&
+        (s_shared.active_job == REQ_FLUSH || s_shared.active_job == REQ_READER_CLOUD ||
+         (s_shared.active_job == REQ_CLOUD_TODAY && s_flush_in_progress));
+    if (send_before_lock && s_shared.active_job == REQ_FLUSH) *weread_net_cancel_flag() = true;
     // 已取消的字体请求可能还在 DNS 内等待；保留这次电源键请求，等驱动确认关闭。
     // A cancelled font job may still be resolving DNS. Keep this power request until radio shutdown is acknowledged.
     const int wait_ms = s_shared.active_job == REQ_NETWORK_JOB && s_shared.network_cancelled ? 30000 : WR_STANDBY_WAIT_MS;
     UNLOCK();
-    if (s_reader.active) {
-        if (s_reader.unsaved_seconds || s_reader.position_dirty) persist_reader(s_reader.position_dirty);
-        weread_reader_flush_now();
-    }
+    if ((send_before_lock || s_reader.active) && weread_has_session() && pending_work(false)) s_flush_again = true;
     wake();
 
     const int64_t start = esp_timer_get_time() / 1000;
@@ -1453,12 +1514,48 @@ bool weread_prepare_standby(void) {
             apply_settle(start);
             return true;
         }
+        if (state == STANDBY_REQUESTED && finishing_reader_job && elapsed >= wait_ms) {
+            // 已送出的请求仍可能有回执；放回事件循环，待无线关闭后完成原来的锁屏。
+            // Keep the lock intent while a dispatched request completes; poll for radio teardown from the UI.
+            s_reader_lock_deferred = true;
+            return false;
+        }
         if (state == STANDBY_FAILED || elapsed >= wait_ms) break;
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     ESP_LOGW(TAG, "standby postponed: worker is busy");
     weread_resume_standby();
     return false;
+}
+
+bool weread_prepare_standby(void) {
+    return prepare_standby(false);
+}
+
+bool weread_prepare_reader_lock(void) {
+    if (s_reader_lock_deferred) {
+        LOCK();
+        const bool parked = s_shared.standby == STANDBY_PARKED;
+        UNLOCK();
+        if (parked) {
+            s_reader_lock_deferred = false;
+            apply_settle(0);
+        }
+        return parked;
+    }
+    return prepare_standby(true);
+}
+
+bool weread_poll_reader_lock(bool user_input) {
+    if (!s_reader_lock_deferred) return false;
+    LOCK();
+    const standby_state_t state = s_shared.standby;
+    UNLOCK();
+    if (user_input || state == STANDBY_FAILED) {
+        weread_resume_standby();
+        return false;
+    }
+    return state == STANDBY_PARKED;
 }
 
 bool weread_reader_active(void) {

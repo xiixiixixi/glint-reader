@@ -199,7 +199,7 @@ static void perform_power_action(
     const int leaf = ctx->leaf;
     if (release_page && current->on_exit != NULL) current->on_exit(ctx);
     if (power_off) weread_wait_upload(WR_UPLOAD_WAIT_MS);
-    bool ready = weread_prepare_standby();
+    bool ready = power_off ? weread_prepare_standby() : weread_prepare_reader_lock();
     bool woke = false;
     if (ready) woke = enter_lock_and_sleep(ctx->hl, &s_lock_ignore_until_ms, power_off);
     else ESP_LOGW(TAG, "power action postponed: background work still busy");
@@ -409,6 +409,10 @@ void app_loop_run(const app_loop_config_t* config) {
             app_redraw_t redraw = current->on_tick(&ctx);
             if (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) held_key = -1;
             present_page(&ctx, current, &gesture, redraw);
+        }
+        if (weread_poll_reader_lock(touch.touched || released || ctx.request_home || ctx.request_return ||
+                                    ctx.request_app || ctx.request_power == APP_POWER_OFF)) {
+            ctx.request_power = APP_POWER_STANDBY;
         }
         if (ctx.request_power != APP_POWER_NONE && !current->holds_pmu) {
             if (config->before_power_action) config->before_power_action();

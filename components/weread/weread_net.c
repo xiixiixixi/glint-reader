@@ -55,6 +55,7 @@ static volatile bool s_disconnected; ///< 收到过断开事件，等待重连�
 static esp_netif_t* s_netif;
 static esp_event_handler_instance_t s_wifi_event, s_ip_event;
 static atomic_bool s_wifi_ready;
+static atomic_bool s_has_ip;
 static bool s_started, s_loop_owned, s_up;
 static bool s_ps_saved; ///< 空闲省电已打开。/ Power save is on because the network is idle.
 static uint8_t s_channel; ///< 上次连上的信道，仅作扫描起点。/ Channel of the last connection; only the scan's starting point.
@@ -128,6 +129,7 @@ static void on_event(void* arg, esp_event_base_t base, int32_t id, void* data) {
         const wifi_event_sta_connected_t* event = data;
         if (event && event->channel >= 1 && event->channel <= 14) s_channel = event->channel;
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        s_has_ip = false;
         const wifi_event_sta_disconnected_t* event = data;
         if (s_events) xEventGroupClearBits(s_events, k_bit_got_ip);
         s_disconnected = true;
@@ -136,8 +138,10 @@ static void on_event(void* arg, esp_event_base_t base, int32_t id, void* data) {
         ESP_LOGW(TAG, "sta disconnected reason=%u rssi=%d", event ? (unsigned)event->reason : 0,
                  event ? (int)event->rssi : 0);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        s_has_ip = true;
         if (s_events) xEventGroupSetBits(s_events, k_bit_got_ip);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        s_has_ip = false;
         if (s_events) xEventGroupClearBits(s_events, k_bit_got_ip);
     }
 }
@@ -180,6 +184,7 @@ static void wifi_down(void) {
         esp_event_handler_instance_unregister(IP_EVENT, ESP_EVENT_ANY_ID, s_ip_event);
         s_ip_event = NULL;
     }
+    s_has_ip = false;
     if (s_netif) {
         esp_netif_destroy_default_wifi(s_netif);
         s_netif = NULL;
@@ -349,6 +354,10 @@ static esp_err_t sync_time(void) {
 bool weread_net_is_up(void) {
     // 停止超时仍持有驱动；后台会继续尝试释放。/ Keep ownership visible until teardown succeeds so the worker can retry.
     return s_wifi_ready;
+}
+
+bool weread_net_has_ip(void) {
+    return s_wifi_ready && s_has_ip;
 }
 
 volatile bool* weread_net_cancel_flag(void) {
