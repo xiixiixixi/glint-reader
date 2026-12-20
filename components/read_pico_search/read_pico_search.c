@@ -132,3 +132,40 @@ bool read_pico_search_match(const char* filename, const char* query) {
     }
     return false;
 }
+
+// 共用拼音表，候选只含基本区汉字。内置小字库通过 preferred 限制可选范围。
+// Reuse the dictionary for basic CJK. The small embedded font restricts choices to preferred glyphs.
+unsigned read_pico_search_candidates(const char *pinyin, const char *preferred, bool extended,
+                                     unsigned skip, char out[][4], unsigned capacity) {
+    if (!pinyin || !*pinyin || !preferred || !out || !capacity) return 0;
+    unsigned syllable = 0;
+    const size_t count = sizeof(search_syllable_offsets) / sizeof(search_syllable_offsets[0]);
+    while (syllable < count && strcmp(search_syllables + search_syllable_offsets[syllable], pinyin)) syllable++;
+    if (syllable == count) return 0;
+    const size_t len = strlen(preferred);
+    size_t offset = 0;
+    unsigned written = 0;
+    for (size_t at = 0; written < capacity;) {
+        uint32_t cp;
+        int group;
+        bool favorite = offset < len;
+        if (favorite) {
+            if (!utf8(preferred, len, &offset, &cp)) break;
+            group = lookup(cp);
+        } else {
+            if (!extended || at >= sizeof(search_codepoints) / sizeof(search_codepoints[0])) break;
+            cp = search_codepoints[at];
+            group = search_groups[at++];
+        }
+        if (cp < 0x4e00 || cp > 0x9fff || group < 0) continue;
+        for (unsigned j = search_group_offsets[group]; j < search_group_offsets[group + 1]; ++j) {
+            if (search_readings[j] != syllable) continue;
+            char text[4] = {(char)(0xe0 | cp >> 12), (char)(0x80 | ((cp >> 6) & 63)), (char)(0x80 | (cp & 63)), 0};
+            if (!favorite && strstr(preferred, text)) break;
+            if (skip) skip--;
+            else memcpy(out[written++], text, sizeof(text));
+            break;
+        }
+    }
+    return written;
+}

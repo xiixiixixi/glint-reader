@@ -13,12 +13,43 @@ Frozen: send raw files sequentially without multipart; AP-only provisioning neve
 <title>小纸 Pico · Read Pico</title>
 <style>
 body{font:17px/1.6 system-ui,sans-serif;max-width:680px;margin:40px auto;padding:0 24px;color:#222;background:#faf9f5}h1{font-size:28px}button,input{font:inherit;max-width:100%}button{padding:8px 16px;margin:8px 8px 0 0}li{overflow-wrap:anywhere;margin:16px 0}.hint{color:#555}progress{width:100%}small{display:block}button:disabled{opacity:.5}
+#wallSection{margin:20px 0;border-block:1px solid #ccc;padding:14px 0}
+#wallSection summary{cursor:pointer;font-size:21px;font-weight:600}
+#wallSection p{font-size:15px;margin:10px 0}
+#wallSlot{font:inherit;padding:6px 10px;max-width:62%;min-width:0}
+#wallPick{display:block;position:relative;margin:12px 0}
+#wallPick span{display:block;padding:8px;text-align:center;border:1px solid #888;border-radius:5px;background:white}
+#wallFile{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+#wallFile:disabled+span{opacity:.5}
+#wallFile:focus-visible+span{outline:2px solid #222}
+#wallCanvas{background:white;border:1px solid #ccc;margin:auto;width:min(100%,225px,32vh);touch-action:none;cursor:grab}
+#wallCanvas:not([hidden]){display:block}
+#wallControls{display:grid;gap:12px;margin:12px 0}
+#wallControls label{display:flex;gap:16px;align-items:center;justify-content:space-between}
+#wallZoom{flex:1;min-width:0;accent-color:#222}
+#wallActions{display:flex;gap:10px}
+#wallActions button{margin:0;border:1px solid #888;border-radius:5px;background:white}
+#wallActions #wallSend{flex:1;color:white;border-color:#222;background:#222}
 </style>
+<body>
 <h1>小纸 Pico · WiFi 传书</h1>
 <p class="hint">Read Pico · 保持手机与设备在同一网络。支持 TXT / EPUB；同名图书须明确选择替换或跳过。</p>
 <p id="info" role="status">正在查询存储空间…</p>
 <input id="files" aria-label="选择图书" type="file" accept=".txt,.epub" multiple>
 <br><button id="send" disabled>开始上传</button><button id="cancel" disabled>取消当前及剩余队列</button>
+<details id="wallSection">
+<summary>上传壁纸</summary>
+<p class="hint" id="wallHelp">选择照片后，可在预览上拖动取景。只发送适合小纸的灰度壁纸，原图留在手机上。</p>
+<p id="wallInfo" class="hint"></p>
+<label id="wallPick"><input id="wallFile" type="file" accept="image/jpeg,image/png,image/webp" disabled><span id="wallPickText">选择照片</span></label>
+<canvas id="wallCanvas" width="684" height="1216" aria-label="壁纸预览，拖动调整取景" hidden></canvas>
+<div id="wallControls">
+<label>缩放 <input type="range" min="100" max="350" value="100" id="wallZoom" disabled></label>
+<label>壁纸编号 <input type="text" id="wallSlot" inputmode="numeric" maxlength="9" size="12" placeholder="留空自动新增" disabled></label>
+<div id="wallActions"><button type="button" id="wallReset" disabled>重置</button><button type="button" id="wallSend" disabled>上传到小纸</button></div>
+</div>
+<p id="wallStatus" role="status"></p>
+</details>
 <section><h2>上传字体</h2>
 <p id="fontInfo" class="hint">正在查询字体上传条件…</p>
 <input id="fontFiles" aria-label="选择 TTF 字体" type="file" accept=".ttf" multiple disabled>
@@ -47,14 +78,16 @@ body{font:17px/1.6 system-ui,sans-serif;max-width:680px;margin:40px auto;padding
 <script>
 const $=id=>document.getElementById(id);let policy,busy=false,cancelled=false,activeXHR=null,page=0,pages=0;
 const size=n=>n>=1048576?(n/1048576).toFixed(2)+' MB':Math.ceil(n/1024)+' KB';
-async function info(){
-  const r=await fetch('/info',{cache:'no-store'});if(!r.ok)throw Error('无法查询存储空间');policy=await r.json();
+async function info(options={}){
+  const r=await fetch('/info',{cache:'no-store',...options});if(!r.ok)throw Error('无法查询存储空间');policy=await r.json();
   $('info').textContent=(policy.mode==='sta'?'已有 WiFi':'设备热点')+' · 图书上传到'+(policy.is_flash?'内置存储':'TF 卡')+' · 剩余 '+size(policy.free_bytes)+' · 图书单文件'+(policy.file_limit?'上限 '+size(policy.file_limit):'不限大小');
   $('fontInfo').textContent=policy.fonts_enabled?'字体保存到 TF 卡 '+policy.font_root+' · 单文件上限 '+size(policy.font_limit):'字体需要 TF 卡；请挂载后重新进入传书。';
   $('fontFiles').disabled=$('sendFonts').disabled=busy||!policy.fonts_enabled;
+  $('wallInfo').textContent=policy.wallpapers_enabled?'':'请插入存储卡，重新进入传书页。';
+  wallpaperControls();
   $('network').hidden=policy.mode!=='ap';$('saved').textContent=policy.wifi_configured?'已保存：'+policy.wifi_ssid:'尚未保存网络';
 }
-function lock(value){busy=value;$('send').disabled=$('files').disabled=$('searchButton').disabled=$('previous').disabled=$('next').disabled=value;$('fontFiles').disabled=$('sendFonts').disabled=value||!policy?.fonts_enabled;$('cancel').disabled=!value;document.querySelectorAll('[data-mutate]').forEach(b=>b.disabled=value);if(!value){$('previous').disabled=page<=0;$('next').disabled=page+1>=pages;}}
+function lock(value){busy=value;wallpaperControls();$('send').disabled=$('files').disabled=$('searchButton').disabled=$('previous').disabled=$('next').disabled=value;$('fontFiles').disabled=$('sendFonts').disabled=value||!policy?.fonts_enabled;$('cancel').disabled=!value;document.querySelectorAll('[data-mutate]').forEach(b=>b.disabled=value);if(!value){$('previous').disabled=page<=0;$('next').disabled=page+1>=pages;}}
 function button(parent,label,action){const b=document.createElement('button');b.type='button';b.textContent=label;b.dataset.mutate='1';b.disabled=busy;b.onclick=action;parent.append(b);return b;}
 async function request(url,options){const response=await fetch(url,options);let body;try{body=await response.json();}catch(e){throw Error('设备响应无法解析，请检查连接后重试');}return {status:response.status,body};}
 function cleanupButton(row,name){button(row,'重试清理阅读进度',async()=>{if(busy)return;lock(true);try{const r=await request('/books?name='+encodeURIComponent(name)+'&action=retry_progress',{method:'POST'});if(r.status!==200)throw Error(r.body.error||'清理失败');row.textContent=name+'：阅读进度已清理';}catch(e){const note=document.createElement('small');note.textContent=e.message;row.append(note);}finally{lock(false);}});}
@@ -104,9 +137,108 @@ $('cancel').onclick=()=>{cancelled=true;if(activeXHR)activeXHR.abort();};
 $('searchForm').onsubmit=e=>{e.preventDefault();if(busy)return;page=0;loadBooks().catch(e=>$('listState').textContent=e.message);};
 $('previous').onclick=()=>{if(busy||page<=0)return;--page;loadBooks().catch(e=>$('listState').textContent=e.message);};
 $('next').onclick=()=>{if(busy||page+1>=pages)return;++page;loadBooks().catch(e=>$('listState').textContent=e.message);};
-info().then(()=>{lock(false);return loadBooks();}).catch(e=>$('info').textContent=e.message+'，请刷新重试。');
+// 将预览转换为屏幕字节，每对像素中左像素位于低四位。
+// Preview and upload use the same pixels. Each byte holds the left pixel in its low nibble.
+const wallpaperControls=(()=>{
+  const canvas=$('wallCanvas'),zoom=$('wallZoom'),slot=$('wallSlot'),file=$('wallFile');
+  const W=canvas.width,H=canvas.height;
+  const status=message=>{$('wallStatus').textContent=message};
+  let photo=null,seq=0,dx=0,dy=0,drag=null,pixels=null;
+  function controls(){
+    const disabled=busy||!policy?.wallpapers_enabled;
+    file.disabled=slot.disabled=disabled;
+    zoom.disabled=$('wallReset').disabled=$('wallSend').disabled=disabled||!pixels;
+    $('wallPickText').textContent=pixels?'更换照片':'选择照片';
+    if(disabled)drag=null;
+  }
+  function draw(){
+    const ctx=canvas.getContext('2d',{willReadFrequently:true});
+    const scale=Math.max(W/photo.naturalWidth,H/photo.naturalHeight)*Number(zoom.value)/100;
+    const w=scale*photo.naturalWidth,h=scale*photo.naturalHeight;
+    dx=Math.max((W-w)/2,Math.min((w-W)/2,dx));
+    dy=Math.max((H-h)/2,Math.min((h-H)/2,dy));
+    ctx.fillStyle='white';ctx.fillRect(0,0,W,H);ctx.drawImage(photo,(W-w)/2+dx,(H-h)/2+dy,w,h);
+    const image=ctx.getImageData(0,0,W,H),data=image.data;
+    const out=new Uint8Array(W*H/2);
+    for(let i=0;i<W*H;i++){
+      const p=4*i,v=Math.round((data[p]*.299+data[p+1]*.587+data[p+2]*.114)/17);
+      out[i>>1]|=v<<((i&1)*4);
+      data[p]=data[p+1]=data[p+2]=v*17;
+    }
+    ctx.putImageData(image,0,0);pixels=out;canvas.hidden=false;status('');
+  }
+  function reset(){zoom.value='100';dx=dy=0;draw()}
+  file.onchange=async()=>{
+    const f=file.files?.[0];file.value='';
+    if(!f||busy)return;
+    const requestId=++seq;
+    pixels=photo=drag=null;canvas.hidden=true;controls();
+    if(!['image/jpeg','image/png','image/webp'].includes(f.type)){status('无法识别格式，请选择常见照片或截图。');return}
+    if(f.size>32*1024*1024){status('请选择不超过 32 兆字节的照片。');return}
+    status('正在读取照片…');
+    const url=URL.createObjectURL(f);
+    try{
+      const source=new Image();source.src=url;await source.decode();
+      if(seq!==requestId)return;
+      if(!source.naturalWidth||!source.naturalHeight)throw Error();
+      photo=source;reset();
+    }catch{
+      if(seq===requestId){photo=pixels=null;status('无法读取照片，请重新选择。')}
+    }finally{URL.revokeObjectURL(url);controls()}
+  };
+  canvas.onpointerdown=e=>{
+    if(!pixels||busy||!e.isPrimary)return;
+    canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,dx,dy];
+  };
+  canvas.onpointermove=e=>{
+    if(!drag||busy||!e.isPrimary)return;
+    dx=drag[2]+(e.clientX-drag[0])*W/canvas.clientWidth;
+    dy=drag[3]+(e.clientY-drag[1])*H/canvas.clientHeight;
+    draw();
+  };
+  canvas.onpointerup=canvas.onpointercancel=canvas.onlostpointercapture=()=>{drag=null};
+  zoom.oninput=draw;$('wallReset').onclick=reset;slot.onchange=()=>status('');
+  $('wallSend').onclick=async()=>{
+    if(!pixels||busy||!policy?.wallpapers_enabled)return;
+    const chosen=slot.value.trim();
+    if(chosen&&!/^[1-9][0-9]{0,8}$/.test(chosen))return status('请填正整数编号，或留空自动新增。');
+    const replaceNotice='如果这个位置正在使用，下次休眠会直接显示新图。';
+    const controller=new AbortController(),opts={mode:'same-origin',redirect:'error',cache:'no-store',signal:controller.signal};
+    cancelled=false;activeXHR=controller;lock(true);status('正在检查存储卡…');
+    try{
+      await info(opts);
+      if(!policy.wallpapers_enabled)throw Error('请插入存储卡，重新进入传书页。');
+      if(policy.free_bytes<pixels.byteLength)throw Error('存储空间不足。');
+      const number=chosen||policy.wallpaper_next;
+      if(!number)throw Error('无法新增壁纸，请重新检查存储卡。');
+      const label='我的壁纸 '+number,url='/wallpapers?slot='+number;
+      const send=overwrite=>request(url+(overwrite?'&overwrite=1':''),{...opts,method:'PUT',body:pixels});
+      const current=await request(url,opts);
+      if(current.status!==200&&current.status!==404)throw Error(current.body.error||'无法检查壁纸。');
+      const exists=current.status===200;
+      if(exists&&!chosen)throw Error('壁纸列表已变动，请重试。');
+      if(exists&&!confirm('确定替换「'+label+'」？原壁纸将被覆盖。\n'+replaceNotice)){status('已保留原壁纸。');return}
+      status('正在上传壁纸…');
+      let response=await send(exists);
+      if(response.status===409&&response.body.conflict&&!exists){
+        if(!chosen)throw Error('壁纸列表已变动，请重试。');
+        if(!confirm('「'+label+'」已有新壁纸，确定替换？\n'+replaceNotice)){status('已保留原壁纸。');return}
+        response=await send(true);
+      }
+      if(response.status!==200||!response.body.ok)throw Error(response.body.error||'未能保存壁纸。');
+      status('已保存。请在小纸「设置 → 休眠壁纸」选择「'+label+'」。'+(response.body.warning||''));
+      await info(opts).catch(()=>{});
+    }catch(e){
+      status(cancelled?'已取消，请检查小纸上的保存结果。':e instanceof TypeError?'连接中断，请检查保存结果。':e.message);
+    }finally{activeXHR=null;lock(false)}
+  };
+  if(document.location?.hash==='#wallSection')$('wallSection').open=true;
+  return controls;
+})();
+info().then(()=>{lock(false);return loadBooks();}).catch(e=>{$('info').textContent=e.message+'，请刷新重试。';});
 async function configure(method,body){$('saveWifi').disabled=$('forgetWifi').disabled=true;$('wifiResult').textContent='正在保存…';try{const r=await fetch('/wifi',{method,headers:{'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});const result=await r.json();if(!r.ok)throw Error(result.error||'配置失败');$('password').value='';$('wifiResult').textContent=method==='DELETE'?'已遗忘网络。':'已保存。请在设备上选择“已有 WiFi”；热点暂时保持连接。';await info();}catch(e){$('wifiResult').textContent=e.message;}finally{$('saveWifi').disabled=$('forgetWifi').disabled=false;}}
 $('wifiForm').onsubmit=e=>{e.preventDefault();const ssid=$('ssid').value,password=$('password').value;if(new TextEncoder().encode(ssid).length>32){$('wifiResult').textContent='SSID 超过32字节，请缩短名称。';return;}configure('POST',{ssid,password});};
 $('forgetWifi').onclick=()=>configure('DELETE');
 </script>
+</body>
 </html>

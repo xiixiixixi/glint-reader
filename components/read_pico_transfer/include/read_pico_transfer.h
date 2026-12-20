@@ -6,6 +6,8 @@
  * AP/STA transfer lifecycle and cross-task status; caller supplies storage policy.
  * 冻结：图书 TXT/EPUB；完整字体部署使用独立 TF 目录的 TTF；不依赖页面或图书实现。
  * Frozen: TXT/EPUB books and complete TTF fonts in a separate TF directory; no page or book implementation dependency.
+ * 为保留原图并支持追加，壁纸仅写入独立 TF 目录的数字文件名。
+ * Append to a numbered library in the dedicated TF directory, preserving original images.
  * 冻结：热点网页或停服后的设备触屏可配网；已有WiFi模式不接受远程修改凭据。
  * Frozen: AP webpage or stopped-service device UI may provision; STA rejects remote credential changes.
  */
@@ -41,6 +43,7 @@ typedef struct {
     uint64_t (*free_bytes_cb)(void *ctx); ///< 查询可用字节 / Query available bytes
     void *free_bytes_ctx; ///< 回调上下文，stop 前有效 / Callback context valid until stop
     esp_err_t (*file_changed_cb)(const char *path); ///< 文件提交或删除后清除进度；失败不回滚文件 / Clear progress after commit or deletion; failure never rolls back the file
+    const char *wallpaper_dir; ///< 可选 TF 壁纸目录，启动时复制 / Optional TF wallpaper directory, copied at start
 } read_pico_transfer_cfg_t;
 
 typedef struct {

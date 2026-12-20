@@ -431,7 +431,7 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
     if (s_view == TRANSFER_PASSWORD) { draw_password(fb); return; }
     (void)ctx;
     ui_clear_page(fb);
-    ui_draw_header(fb, "传书 Transfer", "浏览器上传图书或 TTF 字体");
+    ui_draw_header(fb, "传书 Transfer", "传书、上传字体和壁纸");
     for (int i = 0; i < 2; ++i) {
         EpdRect r = control_rect(i);
         if (s_pressed == i) ui_draw_pressed_round_rect(fb, r, UI_BTN_RADIUS);
@@ -563,6 +563,7 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
             s_free = book_store_free_bytes(&s_root);
             read_pico_transfer_cfg_t cfg = {.mode = s_mode, .root_dir = s_root.path, .is_flash = s_root.is_flash,
                 .font_dir = s_root.is_flash ? NULL : "/sdcard/fonts",
+                .wallpaper_dir = s_root.is_flash ? NULL : "/sdcard/wallpapers",
                 .file_limit = book_store_file_limit(&s_root), .free_bytes_cb = free_bytes, .free_bytes_ctx = &s_root, .file_changed_cb = book_file_changed};
             err = read_pico_transfer_start(&cfg);
             s_session_started = err == ESP_OK;

@@ -59,8 +59,8 @@ void ui_battery_draw(uint8_t* fb, EpdRect area) {
 
 EpdRect ui_battery_header_area(app_ctx_t* ctx) {
     (void)ctx;
-    return (EpdRect){ui_content_right() - UI_BRAND_ICON_SIZE - UI_GAP - UI_BATTERY_WIDTH,
-                     UI_HEADER_TITLE_Y + (UI_BRAND_ICON_SIZE - UI_BATTERY_HEIGHT) / 2,
+    return (EpdRect){ui_content_right() - UI_BATTERY_WIDTH,
+                     UI_HEADER_RULE_Y / 2 - UI_BATTERY_HEIGHT / 2,
                      UI_BATTERY_WIDTH, UI_BATTERY_HEIGHT};
 }
 

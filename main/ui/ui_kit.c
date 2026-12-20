@@ -1150,10 +1150,24 @@ void ui_draw_brand_icon(uint8_t* framebuffer, int x, int y) {
                            _binary_brand_icon_4bpp_bin_start, framebuffer);
 }
 
+void ui_draw_brand_title(uint8_t* fb, int x, int center_y, int px, const char* title) {
+    ui_draw_brand_icon(fb, x, center_y - UI_BRAND_ICON_SIZE / 2);
+    ui_text_vc(fb, x + UI_BRAND_TEXT_OFFSET, center_y, px, title, EPD_DRAW_ALIGN_LEFT, false);
+}
+
 void ui_draw_brand_header(uint8_t* framebuffer, const char* title, const char* subtitle) {
-    const ui_header_skel_t header = ui_header_skel(title, subtitle, UI_BRAND_ICON_SIZE);
-    ui_draw_header_skel(framebuffer, &header, title, subtitle);
-    ui_draw_brand_icon(framebuffer, header.accessory.x, header.accessory.y);
+    const int center = UI_HEADER_RULE_Y / 2;
+    if (subtitle && *subtitle) {
+        const int x = UI_MARGIN + UI_BRAND_TEXT_OFFSET;
+        ui_draw_brand_icon(framebuffer, UI_MARGIN, center - UI_BRAND_ICON_SIZE / 2);
+        ui_text_vc(framebuffer, x, center - (UI_PX_SUB + UI_GAP) / 2,
+                   UI_PX_TITLE, title, EPD_DRAW_ALIGN_LEFT, false);
+        ui_text_vc(framebuffer, x, center + (UI_PX_TITLE + UI_GAP) / 2,
+                   UI_PX_SUB, subtitle, EPD_DRAW_ALIGN_LEFT, false);
+    } else {
+        ui_draw_brand_title(framebuffer, UI_MARGIN, center, UI_PX_TITLE, title);
+    }
+    ui_hairline(framebuffer, UI_HEADER_RULE_Y, UI_MARGIN, ui_content_width(), UI_GRAY_BLACK);
 }
 
 #define UI_SAMPLE_TEXT "滚滚长江东逝水"

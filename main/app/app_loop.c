@@ -7,11 +7,13 @@
  * Event loop for touch, navigation, display, locking and delayed SD font loading.
  *
  * 冻结：各页解释自己的手势；只有 owns_keys 页可接管三键，并须保留强刷和回首页入口。
- * 同键单指 500ms 只触发一次长按，中断取消。用户要求底栏简化，右下箭头按下直回首页。
+ * 同键单指 500ms 只触发一次长按，中断取消。右下箭头按下直回首页。
+ * 全屏游戏中隐藏箭头时热区交还页面，避免按确认时误退。
  * 左侧返回逐层恢复页面及其页码，不弹出页面列表。
  * Frozen: Pages interpret their own gestures. Pages owning the three keys keep full refresh and a Home exit.
- * A single-finger 500ms hold fires once; interruptions cancel it. Per the user's simplified footer,
+ * A single-finger 500ms hold fires once; interruptions cancel it. In the simplified footer,
  * the bottom-right arrow goes straight Home on press. Back restores one page and its index at a time.
+ * While a full-screen game hides Home, give its area to the page to prevent unintended exits.
  */
 
 #include "app_loop.h"
@@ -36,6 +38,9 @@
 #include "ui_menu.h"
 #include "ui_gesture.h"
 #include "weread.h"
+#ifdef ESP_PLATFORM
+#include "gb/usb_games.h"
+#endif
 
 #define TAG "app_loop"
 
@@ -262,7 +267,18 @@ void app_loop_run(const app_loop_config_t* config) {
     ESP_LOGI(TAG, "UI ready on %s", current->title);
     if (config->on_ready) config->on_ready();
 
+#ifdef ESP_PLATFORM
+    usb_games_init();
+#endif
     while (true) {
+#ifdef ESP_PLATFORM
+        // 主循环独占文件操作，执行期间不切页、不休眠。网络传书与运行中的游戏保留文件所有权。
+        // Serialize USB with navigation and sleep. Leave file ownership to transfer and game sessions.
+        bool usb_busy = was_touched || current->holds_pmu || current == app_transfer_page() ||
+                        current == app_update_page() || current == app_gb_page() ||
+                        (current->has_active_io && current->has_active_io());
+        if (usb_games_poll(usb_busy)) last_input_ms = esp_timer_get_time() / 1000;
+#endif
         weread_sync_pump();
         cst836u_touch_t touch = { 0 };
         esp_err_t err = cst836u_read(config->tp, &touch);
@@ -313,7 +329,8 @@ void app_loop_run(const app_loop_config_t* config) {
         if (pressed && err == ESP_OK) {
             held_key = -1;
             const int key = ui_key_hit_test(touch.x, touch.y);
-            const bool home_hit = ui_home_arrow_hit_test(touch.x, touch.y);
+            const bool home_hit = ui_home_arrow_hit_test(touch.x, touch.y) &&
+                (!current->owns_keys || !current->home_arrow_visible || current->home_arrow_visible());
             ctx.consumed = true;
             if (key >= 0 || home_hit) cancel_gesture(&ctx, current, &gesture);
             if (key >= 0 && current->owns_keys) {

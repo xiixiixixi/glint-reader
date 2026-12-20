@@ -55,7 +55,10 @@ async function readFirmware() {
 }
 
 async function install() {
+  const imports = document.querySelectorAll("#import, #showWall, #learnKeys, #personalize");
+  const available = Array.from(imports).filter(control => !control.disabled);
   button.disabled = true;
+  for (const control of available) control.disabled = true;
   progress.hidden = true;
   let transport;
   let loader;
@@ -127,15 +130,15 @@ async function install() {
     }
     window.removeEventListener("beforeunload", confirmLeaving);
     button.disabled = false;
+    for (const control of available) control.disabled = false;
   }
 }
 
 if (window.isSecureContext && typeof navigator.serial?.requestPort === "function") {
   button.disabled = false;
-  show("请只连接要安装微光的那台小纸。");
+  show("用数据线连接小纸。已装新版可直接导入游戏和壁纸。");
   button.addEventListener("click", install);
 } else {
   button.hidden = true;
-  document.querySelector(".lead").hidden = true;
   show("请在电脑上用 Chrome（谷歌浏览器）或 Edge（微软浏览器）打开本页，再用数据线连接小纸。");
 }

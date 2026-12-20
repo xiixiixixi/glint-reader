@@ -1,14 +1,16 @@
 # Glint（微光）· 小纸 Pico 阅读固件
 
-![Glint 的缺耳黑猫，以及首页和休眠画面](docs/images/glint-cover.png)
+<img align="left" width="116" src="web/install/cat.webp" alt="翻书的小黑猫">
 
 出门前，在小纸上把微信书架里的书下载好。路上断网也能翻页，短按电源键就合上书，再按一下回到刚才那页。重新联网后，小纸会把阅读位置和时长传回微信读书。
 
 **[用网页安装到小纸](https://xiixiixixi.github.io/glint-reader/) · [第一次安装指南](docs/INSTALL.md) · [离线安装包和版本记录](https://github.com/xiixiixixi/glint-reader/releases)**
 
-在电脑上用 Chrome（谷歌浏览器）或 Edge（微软浏览器）打开安装页，用数据线连上小纸，点按钮选择设备即可刷入。首次使用时，在小纸上打开「传书配网」连上无线网，再到「设置 → 字体 → 下载完整字库」。存储卡可以一直留在机内。
+在电脑上用 Chrome（谷歌浏览器）或 Edge（微软浏览器）打开安装页，用数据线连上小纸，点「安装固件」后选择设备。首次使用时，在小纸上打开「传书配网」连上无线网，再到「设置 → 字体 → 下载完整字库」。存储卡可以一直留在机内。
 
 适用设备为 **小纸 Pico（Read Pico）**，4.7 英寸墨水屏，ESP32-S3 主控，16 MB 闪存。Glint 是基于原厂固件开发的独立社区项目。[English guide（英文）](README.en.md) · [日本語（日文）](README.ja-JP.md)
+
+**v0.4.0 新增**　[导入掌机游戏](#掌机游戏) · [更换休眠壁纸](#休眠壁纸) · [小猫开机画面](assets/image/init-loading.png)。已安装 v0.3 系列的用户可在小纸上[直接升级](docs/INSTALL.md#在小纸上更新系统)。
 
 ## 从书架到正文
 
@@ -23,12 +25,12 @@
 | 暂停一下 | 短按电源键休眠，也可以放下小纸，静置 5 分钟后自动休眠。再短按一次回到原页。需要关机时进入「设置 → 休眠与关机」。 |
 
 <p align="center">
-  <a href="docs/images/home.png"><img src="docs/images/home.png" width="255" alt="小纸首页，微信读书卡片显示今日阅读与本机同步状态"></a>
+  <a href="web/install/art/home.png"><img src="web/install/art/home.png" width="255" alt="小纸首页，微信读书卡片显示今日阅读与本机同步状态"></a>
   &nbsp;
-  <a href="docs/images/shelf.png"><img src="docs/images/shelf.png" width="255" alt="微信读书演示书架，书名右侧显示已下载或阅读进度"></a>
+  <a href="web/install/art/shelf.png"><img src="web/install/art/shelf.png" width="255" alt="微信读书书架示例，右侧显示阅读进度"></a>
 </p>
 
-左图是未登录的首页，右图是使用虚构书目的微信书架。两张预览都由固件的界面代码绘制，点击可看原尺寸。
+左图为首页，右图为微信书架。图中的阅读数据为示例，书名用序号代替。
 
 ## 我刚读的几分钟，传上去了吗？
 
@@ -45,6 +47,29 @@
 
 书从哪里来，决定它怎样计时。用 Glint 从微信书架下载的书，即使从「本地图书」打开，也会按下载索引同步。自己导入的同名电子书只保存本地进度。若首页提示「待开通统计」，请用同一账号在微信读书官方页面完成「快速配置」。[微信读书统计授权](https://weread.qq.com/r/weread-skills)
 
+## 掌机游戏
+
+插入存储卡，用数据线连接电脑，打开[微光安装页](https://xiixiixixi.github.io/glint-reader/)，点「安装游戏」配对小纸。点「选择本地游戏文件」可一次选多款。小纸无需联网，也不用重复安装固件。
+
+- **文件**　支持部分 `.gb` 和兼容黑白掌机的 `.gbc`，每个文件 32 千字节到 2 兆字节，每张卡最多 100 款。压缩包请先解压。暂不支持彩色专用游戏、声音和联机。固件不附带游戏。
+- **操作**　从首页打开「游戏」，把小纸横过来，机身键朝右。按中间的圈键暂停并查看按键图，点「继续」或「退出」。
+- **存档**　支持存档的游戏，请在游戏内保存再退出。暂停只保留当前画面。点游戏旁的「管理」可以改名或删除游戏，已有存档会保留。
+
+[查看按键位置与导入说明](docs/INSTALL.md#安装游戏)
+
+## 休眠壁纸
+
+在「设置 → 休眠壁纸」左右滑动，轻点图片可全屏预览。内置七张小猫壁纸，新装默认显示「月下」。
+
+<p align="center">
+  <img src="web/install/art/moon.png" width="21%" alt="月下">
+  <img src="web/install/art/lamp.png" width="21%" alt="灯下读书">
+  <img src="web/install/art/nap.png" width="21%" alt="书上小憩">
+  <img src="web/install/art/turn.png" width="21%" alt="翻书">
+</p>
+
+想用自己的照片，在安装页点「导入壁纸」，可多选、拖动和缩放。推荐 **684 × 1216 像素**的竖图。回到小纸，选「固定」保留一张，或选「轮播」「随机」让小纸每次休眠时换图。[导入、切换与删除壁纸](docs/INSTALL.md#更换休眠壁纸)
+
 ## 同一台小纸，还能怎么读？
 
 官方共创目录里有多种阅读系统。下面按各项目公开介绍的侧重点列出，方便挑选。[小纸社区固件目录](https://dot.mindreset.tech/docs/service/co_create/software/read)
@@ -56,9 +81,7 @@
 | [RickyOS](https://github.com/chinoryunqin/RickyOS) | 希望在阅读器上也使用日常生活工具。 |
 | [Pico Page](https://github.com/eMUQI/pico-page) | 常读本地 EPUB、使用离线词典，或通过 KOReader（跨设备阅读软件）接续阅读位置。 |
 
-## 实测与源码
-
-首个公开版的发布包使用已刷入小纸的应用镜像。实机启动后进入首页、挂载存储卡，并成功取回已登录账号的今日时长。电脑上也单独验过阅读计时。读 12 秒、离开正文 6 秒、回来再读 2 秒，结果计入 14 秒。账号的云端读数和手机页面何时刷新是两个环节。
+## 从源码构建
 
 使用 ESP-IDF v6.1（乐鑫开发框架），在已激活的开发环境中运行以下命令。安装包用户可以跳过这一步。
 
@@ -69,10 +92,12 @@ idf.py set-target esp32s3
 idf.py build
 ```
 
-微信读书核心测试可在电脑上运行 `make -C components/weread/host test`。[阅读与同步实现](components/weread/README.md) · [存储卡与字库](sdcard/README.md) · [反馈问题](https://github.com/xiixiixixi/glint-reader/issues)
+[阅读与同步实现](components/weread/README.md) · [存储卡与字库](sdcard/README.md) · [反馈问题](https://github.com/xiixiixixi/glint-reader/issues)
 
 ## 出处与许可
 
 Glint 基于 MindReset（思维重置）的小纸原厂固件 `6a247cc`。微信读书客户端参考 CrossMux 的公开协议实现。感谢原作者开放这些工作。[原厂源码基线](https://github.com/MindReset/read_pico_firmware/tree/6a247cc94420b85c650b32a6b2c063a360070eee) · [固件许可证 Apache-2.0](LICENSE) · [CrossMux 许可](components/weread/LICENSE_CROSSMUX)
+
+掌机模拟器基于 Mahyar Koshkouei 的 [Peanut-GB（开源掌机模拟器）](https://github.com/deltabeard/Peanut-GB/tree/d0bcca771c83a2638c93a9ae61f3d51f226dc905)，其中包含 Lior Halphon 编写的 [SameBoy](https://github.com/LIJI32/SameBoy) 代码。两者均采用 [MIT 许可证](main/gb/peanut_gb.h)。
 
 墨水屏驱动、板级波形、字体、拼音检索和图像解码组件保留各自许可。完整寒蝉端黑体随字体包附带授权文件。[墨水屏驱动](components/epdiy/LICENSE) · [面板波形](components/e0470_epaper_waveform/LICENSE) · [寒蝉端黑体](sdcard/fonts/OFL.txt) · [拼音数据](components/read_pico_search/README.md) · [图像解码](main/book/vendor/README.md) · [板级蜂鸣驱动](components/pwm_audio/LICENSE)

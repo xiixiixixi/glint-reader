@@ -39,6 +39,7 @@ static const struct {
     {"微信读书", app_weread_page},
     {"本地图书", app_book_page},
     {"传书配网", app_transfer_page},
+    {"游戏", app_gb_page},
     {"设置", app_settings_page},
 };
 
@@ -187,8 +188,9 @@ static void draw_reading_card(uint8_t* fb, EpdRect card) {
 
 static void render(app_ctx_t* ctx, uint8_t* fb) {
     ui_clear_page(fb);
-    ui_draw_brand_header(fb, UI_BRAND_NAME, NULL);
+    ui_draw_brand_title(fb, UI_MARGIN, UI_HEADER_RULE_Y / 2, UI_PX_TITLE, UI_BRAND_NAME);
     ui_battery_draw(fb, ui_battery_header_area(ctx));
+    ui_hairline(fb, UI_HEADER_RULE_Y, UI_MARGIN, ui_content_width(), UI_GRAY_BLACK);
     draw_reading_card(fb, action_rect(0));
 
     for (size_t i = 1; i < sizeof(s_actions) / sizeof(s_actions[0]); ++i) {
@@ -215,9 +217,12 @@ static void on_enter(app_ctx_t* ctx) {
 
 static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (ctx->now_ms - s_stats_checked_ms < STATS_CHECK_MS) return APP_REDRAW_NONE;
-    bool stats_changed = refresh_stats(ctx);
-    app_redraw_t battery = ui_battery_header_tick(ctx);
-    return stats_changed ? APP_REDRAW_PAGE : battery;
+    const bool stats_changed = refresh_stats(ctx);
+    const bool battery_changed = ui_battery_refresh(ctx->now_ms);
+    if (stats_changed) return APP_REDRAW_PAGE;
+    if (!battery_changed) return APP_REDRAW_NONE;
+    ui_battery_draw(ctx->fb, ui_battery_header_area(ctx));
+    return APP_REDRAW_AREA;
 }
 
 static app_redraw_t on_gesture(app_ctx_t* ctx, const ui_gesture_event_t* event) {

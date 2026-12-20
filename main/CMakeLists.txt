@@ -18,6 +18,7 @@ set(main_requires
     esp_driver_gpio
     esp_driver_usb_serial_jtag
     esp_app_format
+    esp_partition
     app_update
     espressif__cjson
     esp_http_client
@@ -38,7 +39,17 @@ idf_component_register(
         "ui/datamatrix.c"
         "ui/ui_menu.c"
         "apps/app_launcher.c"
+        "apps/app_gb.c"
+        "gb/core.c"
+        "gb/header.c"
+        "gb/gb_store.c"
+        "gb/gb_save.c"
+        "gb/usb_games.c"
+        "gb/usb_wall.c"
         "apps/app_settings_home.c"
+        "apps/app_wallpaper.c"
+        "ui/wallpaper.c"
+        "ui/game_name.c"
         "apps/app_home.c"
         "apps/app_refresh.c"
         "apps/app_reading.c"
@@ -75,12 +86,22 @@ idf_component_register(
         "factory/pmu_selftest.c"
         "factory/vcom_setup.c"
     REQUIRES ${main_requires}
-    INCLUDE_DIRS "." "app" "apps" "font" "ui" "factory" "book" "update"
+    INCLUDE_DIRS "." "gb" "app" "apps" "font" "ui" "factory" "book" "update"
     EMBED_FILES
+        "gb/LICENSE.Peanut-GB"
+        "assets/gb_keys.rle"
         "assets/lock_4bpp.bin"
         "assets/loading_4bpp.bin"
         "assets/brand_icon_4bpp.bin"
+        "assets/wall_0.rle"
+        "assets/wall_1.rle"
+        "assets/wall_2.rle"
+        "assets/wall_7.rle"
+        "assets/wall_8.rle"
+        "assets/wall_9.rle"
         "assets/builtin.ttf"
         "assets/reading.md"
         "../sdcard/fonts/OFL.txt"
 )
+# 将许可随离线与在线镜像一同分发。/ Retain the license in both wired and wireless images.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-u _binary_LICENSE_Peanut_GB_start")

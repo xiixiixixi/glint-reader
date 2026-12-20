@@ -61,7 +61,7 @@ int main(void) {
     assert(ui_battery_header_tick(&ctx) == APP_REDRAW_NONE);
     ui_battery_draw(ctx.fb, ui_battery_header_area(&ctx));
     assert(!strcmp(label, "--%") && reads == 1 && bolts == 0);
-    assert(cleared.x + cleared.width + UI_GAP <= ui_content_right() - UI_BRAND_ICON_SIZE);
+    assert(cleared.x + cleared.width == ui_content_right());
     reading = (pmu_battery_t){.percent = 0, .charge_state = PMU_CHARGE_CHARGING};
     ctx.now_ms = 29999;
     assert(ui_battery_header_tick(&ctx) == APP_REDRAW_NONE && reads == 1);

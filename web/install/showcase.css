@@ -1,0 +1,40 @@
+header nav{display:flex;align-items:center;gap:26px;font-size:14px}
+header nav a:not(.project){text-decoration:none}
+header nav a:hover{text-decoration:underline}
+#features{padding:16px 8px 0}
+.spread{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center;gap:clamp(32px,6.5vw,78px);padding:58px 0;border-bottom:1px solid #dedee8}
+.story h2{font-size:clamp(25px,3vw,34px);letter-spacing:-.04em;margin:0 0 18px;line-height:1.35}
+.story p{font-size:16px;line-height:1.9;margin:12px 0;color:var(--muted);text-wrap:pretty}
+#features figure{margin:0}
+#features figcaption{text-align:center;color:var(--muted);font-size:14px;margin-top:12px}
+#features img{display:block;width:100%;height:auto}
+.book-preview{position:relative;aspect-ratio:1.25;overflow:hidden;background:#efeffa;border-radius:18px}
+#features .shelf,.today{position:absolute;border:1px solid #aaa8bf;background:#fff;border-radius:8px}
+#features .shelf{width:47%;left:11%;top:10%}
+.today{width:55%;right:6%;top:36%;overflow:hidden;aspect-ratio:1.19;box-shadow:0 7px 22px #27254014}
+.today img{transform:translateY(-1.5%)}
+.library img{border-radius:14px;outline:1px solid #dad8e6;outline-offset:6px}
+.library{padding:8px 7px 0}
+#features .library figcaption{margin-top:18px}
+.text-link{background:transparent;font-size:15px;color:var(--accent);padding:9px 0;line-height:1.5}
+.text-link span{padding-left:3px}
+.text-link:hover:enabled{background:none;text-decoration:underline;text-underline-offset:5px}
+.gallery{padding:56px 0 42px;border-bottom:1px solid #dedee8;text-align:center}
+.prints{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:clamp(12px,2.4vw,28px);margin:28px auto 15px;max-width:770px}
+.prints img{border-radius:10px;border:1px solid #dedee8;background:white}
+#notes{padding-block:42px}
+@media(max-width:700px){
+  header nav{gap:14px;font-size:13px}
+  header nav a[href="#notes"]{display:none}
+  header .project{font-size:13px}
+  #features{padding:0 6px}
+  .spread{grid-template-columns:1fr;gap:16px;padding:31px 0}
+  .story h2{margin-bottom:10px}
+  .story p{margin:6px 0;font-size:15px}
+  .book-preview{order:1}
+  .gallery{padding:30px 0 24px;text-align:left}
+  .prints{grid-template-columns:repeat(2,minmax(0,1fr));margin:17px auto 8px;gap:15px}
+  #features figcaption{margin-top:7px;font-size:13px}
+  #notes{padding-block:25px}
+}
+@media(max-width:368px){header nav{gap:9px}header .brand{gap:6px}header .brand b{font-size:30px}}

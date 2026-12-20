@@ -18,6 +18,7 @@ static const struct {
     const app_desc_t* (*page)(void);
 } s_items[] = {
     {"字体", app_font_pick_page},
+    {"休眠壁纸", app_wallpaper_page},
     {"休眠与关机", app_sleep_page},
     {"存储卡", app_storage_page},
     {"系统更新", app_update_page},
@@ -35,7 +36,8 @@ static void on_enter(app_ctx_t* ctx) {
 
 static void render(app_ctx_t* ctx, uint8_t* fb) {
     ui_clear_page(fb);
-    ui_draw_brand_header(fb, "设置", NULL);
+    ui_draw_brand_title(fb, UI_MARGIN, UI_HEADER_RULE_Y / 2, UI_PX_TITLE, "设置");
+    ui_hairline(fb, UI_HEADER_RULE_Y, UI_MARGIN, ui_content_width(), UI_GRAY_BLACK);
     ui_battery_draw(fb, ui_battery_header_area(ctx));
     for (size_t i = 0; i < sizeof(s_items) / sizeof(s_items[0]); ++i) {
         ui_draw_button(fb, tool_rect(i), s_items[i].label, false);

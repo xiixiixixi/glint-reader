@@ -62,6 +62,7 @@ extern "C" {
 #define UI_MARGIN 40
 #define UI_GAP 12
 #define UI_PAD 16
+#define UI_BRAND_TEXT_OFFSET (UI_BRAND_ICON_SIZE + UI_PAD)
 #define UI_BTN_RADIUS 14
 #define UI_CHIP_RADIUS 8
 #define UI_BTN_H 84
@@ -256,7 +257,9 @@ int ui_sample_line_count(void);
 /// Boot / lock image: full-screen 4bpp bitmap; size must match the framebuffer.
 void ui_draw_full_image(uint8_t* framebuffer, const uint8_t* image);
 void ui_draw_brand_icon(uint8_t* framebuffer, int x, int y);
-/// 在短标题页眉右侧放品牌图标。/ Put the mascot beside a short page heading.
+/// 猫与标题作为一组，共用垂直中心。/ Align the mascot and title on one center line.
+void ui_draw_brand_title(uint8_t* fb, int x, int center_y, int px, const char* title);
+/// 小猫固定在页眉左侧，标题与副标题左对齐。/ Anchor the mascot left of the heading and subtitle.
 void ui_draw_brand_header(uint8_t* framebuffer, const char* title, const char* subtitle);
 
 void ui_draw_no_font_page(

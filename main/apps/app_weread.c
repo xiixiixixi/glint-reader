@@ -300,8 +300,10 @@ static void draw_shelf(app_ctx_t* ctx, uint8_t* fb) {
 static void draw_login(uint8_t* fb) {
     char status[96];
     weread_status_text(status, sizeof(status));
-    fit_text(status, UI_PX_SUB, ui_content_width());
-    ui_draw_header(fb, "微信读书 WeRead", status);
+    char subtitle[sizeof(status)];
+    snprintf(subtitle, sizeof(subtitle), "%s", status);
+    fit_text(subtitle, UI_PX_SUB, ui_content_width() - UI_BRAND_TEXT_OFFSET);
+    ui_draw_brand_header(fb, "微信读书 WeRead", subtitle);
     weread_state_t state = weread_state();
     if (s_qr_ready) {
         EpdRect area = {(UI_LOCK_WIDTH - QR_SIDE) / 2, 190, QR_SIDE, QR_SIDE};
@@ -321,7 +323,6 @@ static void draw_login(uint8_t* fb) {
         ui_text(fb, UI_LOCK_WIDTH / 2, 360, UI_PX_BODY, "登录已过期", EPD_DRAW_ALIGN_CENTER, false);
         ui_text(fb, UI_LOCK_WIDTH / 2, 430, UI_PX_CAPTION, "点下方按钮重新扫码", EPD_DRAW_ALIGN_CENTER, false);
     } else if (s_login_wanted) {
-        ui_draw_brand_icon(fb, (UI_LOCK_WIDTH - UI_BRAND_ICON_SIZE) / 2, 380 - UI_GAP - UI_BRAND_ICON_SIZE);
         ui_text(fb, UI_LOCK_WIDTH / 2, 380, UI_PX_BODY, "正在获取二维码…", EPD_DRAW_ALIGN_CENTER, false);
     } else {
         ui_text(fb, UI_LOCK_WIDTH / 2, 380, UI_PX_BODY, "未登录", EPD_DRAW_ALIGN_CENTER, false);

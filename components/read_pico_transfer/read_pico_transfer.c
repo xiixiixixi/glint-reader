@@ -6,6 +6,8 @@
  * AP/STA networking, HTTP reception and file commit; page injects capacity policy.
  * 冻结：图书 TXT/EPUB；为完整字库部署增加独立 TF 字体目录的 TTF 上传。
  * Frozen: TXT/EPUB books; deploy complete fonts through TTF uploads to a separate TF font directory.
+ * 壁纸为网页转换的 4 位灰度图，追加到独立 TF 目录以保留旧图，仅接受正整数编号。
+ * The web page converts wallpapers to 4-bit grayscale for a numbered TF library. Append to preserve existing images.
  * 冻结：UTF-8 名字不转写；先验限额，字体提交前校验，失败清理临时文件。
  * Frozen: Preserve UTF-8 names; check limits first, validate fonts before commit and remove failed parts.
  * 冻结：热点网页或停服设备触屏可配置网络，不自动切模式；凭据只存单个NVS blob，状态不含密码。
@@ -22,6 +24,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include "transfer_font.h"
+#include "include/wallpaper_inventory.h"
 
 /* ---- 请求与存储 / Requests and storage ---- */
 static int hex_value(unsigned char c) {
@@ -159,7 +162,8 @@ static bool temporary_basename(const char *entry, const char *suffix, char name[
     return decode_name(encoded, name) || decode_font_name(encoded, name);
 }
 
-static int cleanup_interrupted(const char *root, unsigned *removed, unsigned *restored) {
+static int cleanup_targets(const char *root, unsigned *removed, unsigned *restored,
+        bool (*temporary_name)(const char *, const char *, char *)) {
     *removed = *restored = 0;
     // 先恢复缺失的旧书，再删未提交片段；不递归、不删除已有完整书或其备份。
     // Restore missing old books before removing uncommitted parts; never recurse or delete complete books or their backups.
@@ -170,7 +174,7 @@ static int cleanup_interrupted(const char *root, unsigned *removed, unsigned *re
         struct dirent *entry;
         while (errno = 0, (entry = readdir(dir)) != NULL) {
             char name[121], path[320], target[288];
-            if (!temporary_basename(entry->d_name, pass ? ".part" : ".rename-backup", name)) continue;
+            if (!temporary_name(entry->d_name, pass ? ".part" : ".rename-backup", name)) continue;
             if (snprintf(path, sizeof(path), "%s/%s", root, entry->d_name) >= (int)sizeof(path) ||
                 snprintf(target, sizeof(target), "%s/%s", root, name) >= (int)sizeof(target)) { result = -1; break; }
             struct stat st;
@@ -190,6 +194,10 @@ static int cleanup_interrupted(const char *root, unsigned *removed, unsigned *re
         if (result) return result;
     }
     return 0;
+}
+
+static int cleanup_interrupted(const char *root, unsigned *removed, unsigned *restored) {
+    return cleanup_targets(root, removed, restored, temporary_basename);
 }
 
 static int commit_file(const char *part, const char *path) {
@@ -355,6 +363,7 @@ static read_pico_transfer_status_t s_status;
 static read_pico_transfer_cfg_t s_cfg;
 static char s_root[160];
 static char s_font_root[160];
+static char s_wallpaper_root[160];
 static httpd_handle_t s_http;
 static esp_netif_t *s_netif;
 static esp_event_handler_instance_t s_events, s_ip_events;
@@ -614,6 +623,8 @@ static esp_err_t respond_error(httpd_req_t *req, int code) {
 
 static esp_err_t index_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, upload_start, upload_end - upload_start - 1);
 }
 
@@ -632,6 +643,10 @@ static esp_err_t info_handler(httpd_req_t *req) {
     cJSON_AddBoolToObject(json, "fonts_enabled", s_font_root[0] != 0);
     cJSON_AddStringToObject(json, "font_root", s_font_root);
     cJSON_AddNumberToObject(json, "font_limit", TRANSFER_FONT_MAX);
+    int count = 0, next = 0;
+    bool available = s_wallpaper_root[0] && wall_inventory(s_wallpaper_root, &count, &next);
+    cJSON_AddBoolToObject(json, "wallpapers_enabled", available);
+    if (available) cJSON_AddNumberToObject(json, "wallpaper_next", next);
     char *body = cJSON_PrintUnformatted(json);
     cJSON_Delete(json);
     if (!body) return ESP_ERR_NO_MEM;
@@ -848,19 +863,10 @@ static esp_err_t books_handler(httpd_req_t *req) {
     return file_response(req, result, true, path);
 }
 
-static esp_err_t upload_handler(httpd_req_t *req) {
-    if (!management_request(req)) return wifi_response(req, "403 Forbidden", "{\"error\":\"请从设备显示的地址打开管理页面\"}");
-    char query[512], encoded[361], name[121], path[288], part[296], replace[8];
-    bool font = req->user_ctx != NULL;
-    if (font && !s_font_root[0]) return wifi_response(req, "409 Conflict", "{\"error\":\"字体需要 TF 卡，请挂载后重新进入传书\"}");
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
-        httpd_query_key_value(query, "name", encoded, sizeof(encoded)) != ESP_OK ||
-        !(font ? decode_font_name(encoded, name) : decode_name(encoded, name)))
-        return respond_error(req, 400);
-    int resolved = resolve_mutation_path(font ? s_font_root : s_root, name, path, sizeof(path));
-    if (resolved) return respond_error(req, resolved);
-    snprintf(part, sizeof(part), "%s.part", path);
-    bool overwrite = httpd_query_key_value(query, "overwrite", replace, sizeof(replace)) == ESP_OK && !strcmp(replace, "1");
+static esp_err_t upload_file(httpd_req_t *req, const char *name, const char *path, bool overwrite,
+        size_t limit, file_changed_cb_t changed) {
+    char part[296];
+    if (snprintf(part, sizeof(part), "%s.part", path) >= (int)sizeof(part)) return respond_error(req, 400);
     portENTER_CRITICAL(&s_lock);
     if (!admission_begin(s_stopping, &s_upload_active)) {
         portEXIT_CRITICAL(&s_lock);
@@ -872,9 +878,8 @@ static esp_err_t upload_handler(httpd_req_t *req) {
     portEXIT_CRITICAL(&s_lock);
     int64_t started = esp_timer_get_time();
     ESP_LOGI("transfer", "receive name=%s bytes=%u", name, (unsigned)req->content_len);
-    file_result_t result = upload_managed(path, part, req->content_len, font ? TRANSFER_FONT_MAX : s_cfg.file_limit,
-        s_cfg.free_bytes_cb(s_cfg.free_bytes_ctx), overwrite, s_buffer, 16384, receive_http, req, upload_progress,
-        font ? NULL : s_cfg.file_changed_cb);
+    file_result_t result = upload_managed(path, part, req->content_len, limit,
+        s_cfg.free_bytes_cb(s_cfg.free_bytes_ctx), overwrite, s_buffer, 16384, receive_http, req, upload_progress, changed);
     portENTER_CRITICAL(&s_lock);
     s_upload_active = false;
     if (result.changed) { s_status.done_count++; s_status.changed_count++; }
@@ -882,6 +887,36 @@ static esp_err_t upload_handler(httpd_req_t *req) {
     if (result.changed) ESP_LOGI("transfer", "committed name=%s bytes=%u elapsed_ms=%lld", name,
              (unsigned)req->content_len, (esp_timer_get_time() - started) / 1000);
     return file_response(req, result, false, path);
+}
+
+static esp_err_t upload_handler(httpd_req_t *req) {
+    if (!management_request(req)) return wifi_response(req, "403 Forbidden", "{\"error\":\"请从设备显示的地址打开管理页面\"}");
+    char query[512], encoded[361], name[121], path[288], replace[8];
+    bool font = req->user_ctx != NULL;
+    if (font && !s_font_root[0]) return wifi_response(req, "409 Conflict", "{\"error\":\"字体需要 TF 卡，请挂载后重新进入传书\"}");
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "name", encoded, sizeof(encoded)) != ESP_OK ||
+        !(font ? decode_font_name(encoded, name) : decode_name(encoded, name)))
+        return respond_error(req, 400);
+    int resolved = resolve_mutation_path(font ? s_font_root : s_root, name, path, sizeof(path));
+    if (resolved) return respond_error(req, resolved);
+    bool overwrite = httpd_query_key_value(query, "overwrite", replace, sizeof(replace)) == ESP_OK && !strcmp(replace, "1");
+    return upload_file(req, name, path, overwrite, font ? TRANSFER_FONT_MAX : s_cfg.file_limit,
+        font ? NULL : s_cfg.file_changed_cb);
+}
+
+static esp_err_t file_info_response(httpd_req_t *req, const char *path, bool wallpaper) {
+    struct stat st;
+    if (stat(path, &st)) {
+        if (wallpaper && errno == ENOENT) return wifi_response(req, "404 Not Found", "{\"exists\":false}");
+        return respond_error(req, errno == ENOENT ? 404 : 507);
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) return respond_error(req, 400);
+    cJSON *json = cJSON_CreateObject();
+    if (!json) return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(json, "name", strrchr(path, '/') + 1);
+    cJSON_AddNumberToObject(json, "size", (double)st.st_size);
+    return send_json(req, json);
 }
 
 static esp_err_t font_info_handler(httpd_req_t *req) {
@@ -893,14 +928,59 @@ static esp_err_t font_info_handler(httpd_req_t *req) {
         return respond_error(req, 400);
     int resolved = resolve_mutation_path(s_font_root, name, path, sizeof(path));
     if (resolved) return respond_error(req, resolved);
+    return file_info_response(req, path, false);
+}
+
+enum { TRANSFER_WALLPAPER_BYTES = WALL_IMAGE_BYTES };
+
+// 不接受文件名、路径或重复参数。/ Reject filenames, paths and duplicate parameters.
+static int wallpaper_request(const char *query, bool put, size_t size, char name[121], bool *overwrite) {
+    if (strncmp(query, "slot=", 5)) return 400;
+    const char *start = query + 5;
+    size_t n = strcspn(start, "&");
+    if (n > WALL_SLOT_DIGITS || (start[n] && (!put || strcmp(start + n, "&overwrite=1")))) return 400;
+    char digits[WALL_SLOT_DIGITS + 1] = {0};
+    memcpy(digits, start, n);
+    int slot;
+    if (!wall_slot_parse(digits, &slot)) return 400;
+    if (put && size > TRANSFER_WALLPAPER_BYTES) return 413;
+    if (size != (put ? TRANSFER_WALLPAPER_BYTES : 0)) return 400;
+    *overwrite = start[n] != 0;
+    snprintf(name, 121, "%d.bin", slot);
+    return 0;
+}
+
+static bool temporary_wallpaper(const char *entry, const char *suffix, char name[121]) {
+    size_t len = strlen(entry), tail = strlen(suffix);
+    if (len <= tail || len - tail > WALL_SLOT_DIGITS + 4 || strcmp(entry + len - tail, suffix)) return false;
+    memcpy(name, entry, len - tail);
+    name[len - tail] = 0;
+    int slot;
+    return wall_slot_filename(name, &slot);
+}
+
+static bool prepare_wallpaper_root(const char *root, bool is_flash) {
     struct stat st;
-    if (stat(path, &st)) return respond_error(req, errno == ENOENT ? 404 : 507);
-    if (!S_ISREG(st.st_mode) || st.st_size < 0) return respond_error(req, 400);
-    cJSON *json = cJSON_CreateObject();
-    if (!json) return ESP_ERR_NO_MEM;
-    cJSON_AddStringToObject(json, "name", strrchr(path, '/') + 1);
-    cJSON_AddNumberToObject(json, "size", (double)st.st_size);
-    return send_json(req, json);
+    unsigned removed, restored;
+    return !is_flash && root && root[0] && (!mkdir(root, 0755) || errno == EEXIST) &&
+        !stat(root, &st) && S_ISDIR(st.st_mode) &&
+        !cleanup_targets(root, &removed, &restored, temporary_wallpaper);
+}
+
+static esp_err_t wallpaper_handler(httpd_req_t *req) {
+    if (!management_request(req)) return wifi_response(req, "403 Forbidden", "{\"error\":\"请从设备显示的地址打开管理页面\"}");
+    if (!s_wallpaper_root[0]) return wifi_response(req, "409 Conflict", "{\"error\":\"壁纸目录不可用，请检查存储卡后重新进入传书\"}");
+    char query[32], name[121], path[288];
+    bool overwrite;
+    bool put = req->method == HTTP_PUT;
+    int status = httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK ?
+        wallpaper_request(query, put, req->content_len, name, &overwrite) : 400;
+    if (status == 400) return wifi_response(req, "400 Bad Request", "{\"error\":\"请使用传书页转换壁纸并指定有效编号\"}");
+    if (status) return respond_error(req, status);
+    int resolved = resolve_mutation_path(s_wallpaper_root, name, path, sizeof(path));
+    if (resolved) return respond_error(req, resolved);
+    if (!put) return file_info_response(req, path, true);
+    return upload_file(req, name, path, overwrite, TRANSFER_WALLPAPER_BYTES, NULL);
 }
 
 /* ---- 生命周期 / Lifecycle ---- */
@@ -933,6 +1013,7 @@ void read_pico_transfer_stop(void) {
 esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     if (!cfg || !cfg->root_dir || !cfg->free_bytes_cb || strlen(cfg->root_dir) >= sizeof(s_root) ||
         (cfg->font_dir && (cfg->is_flash || !cfg->font_dir[0] || strlen(cfg->font_dir) >= sizeof(s_font_root))) ||
+        (cfg->wallpaper_dir && strlen(cfg->wallpaper_dir) >= sizeof(s_wallpaper_root)) ||
         (cfg->mode != READ_PICO_TRANSFER_MODE_AP && cfg->mode != READ_PICO_TRANSFER_MODE_STA)) return ESP_ERR_INVALID_ARG;
     if (s_wifi || s_netif || s_http) return ESP_ERR_INVALID_STATE;
     s_cfg = *cfg; strcpy(s_root, cfg->root_dir); s_cfg.root_dir = s_root;
@@ -961,6 +1042,10 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
             cleanup_interrupted(s_font_root, &removed, &restored)) { err = ESP_FAIL; goto fail; }
     }
     if (removed || restored) ESP_LOGI("transfer", "cleanup removed=%u restored=%u", removed, restored);
+    s_wallpaper_root[0] = 0;
+    if (prepare_wallpaper_root(cfg->wallpaper_dir, cfg->is_flash)) strcpy(s_wallpaper_root, cfg->wallpaper_dir);
+    else if (cfg->wallpaper_dir) ESP_LOGW("transfer", "wallpaper directory unavailable");
+    s_cfg.wallpaper_dir = s_wallpaper_root[0] ? s_wallpaper_root : NULL;
     err = esp_netif_init();
     if (err != ESP_OK) goto fail;
     err = esp_event_loop_create_default();
@@ -1001,7 +1086,7 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     err = esp_wifi_start(); if (err != ESP_OK) goto fail;
     s_started = true;
     httpd_config_t http = HTTPD_DEFAULT_CONFIG();
-    http.stack_size = 12288; http.max_uri_handlers = 10; http.recv_wait_timeout = 5;
+    http.stack_size = 12288; http.max_uri_handlers = 12; http.recv_wait_timeout = 5;
     http.lru_purge_enable = true;
     err = httpd_start(&s_http, &http); if (err != ESP_OK) goto fail;
     const httpd_uri_t routes[] = {
@@ -1010,6 +1095,8 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
         { .uri = "/upload", .method = HTTP_PUT, .handler = upload_handler },
         { .uri = "/fonts", .method = HTTP_PUT, .handler = upload_handler, .user_ctx = (void *)1 },
         { .uri = "/fonts", .method = HTTP_GET, .handler = font_info_handler },
+        { .uri = "/wallpapers", .method = HTTP_GET, .handler = wallpaper_handler },
+        { .uri = "/wallpapers", .method = HTTP_PUT, .handler = wallpaper_handler },
         { .uri = "/books", .method = HTTP_GET, .handler = books_handler },
         { .uri = "/books", .method = HTTP_DELETE, .handler = books_handler },
         { .uri = "/books", .method = HTTP_POST, .handler = books_handler },

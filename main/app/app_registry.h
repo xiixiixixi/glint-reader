@@ -20,10 +20,12 @@ void app_book_open_request(const char* path);
 
 /// 开机默认页及常用页面。/ Boot default page and common pages.
 const app_desc_t* app_home_page(void);
+const app_desc_t* app_gb_page(void);
 const app_desc_t* app_weread_page(void);
 const app_desc_t* app_book_page(void);
 const app_desc_t* app_transfer_page(void);
 const app_desc_t* app_settings_page(void);
+const app_desc_t* app_wallpaper_page(void);
 const app_desc_t* app_update_page(void);
 /// 设置里的工具也可由提示和开机自检直接打开。/ Prompts and boot self-test can also open tools directly.
 const app_desc_t* app_font_pick_page(void);

@@ -15,3 +15,8 @@
 /// 拼音查询可空格分隔，v表示ü；空查询匹配全部。无效UTF-8、NULL或超长输入返回false。
 /// Pinyin queries may contain separating spaces; v represents ü. Empty queries match all; invalid UTF-8, NULL or oversized input returns false.
 bool read_pico_search_match(const char* filename, const char* query);
+
+/// 按完整小写音节分页列出汉字，常用字优先。extended 为 false 时只列常用字。
+/// Page through an exact lowercase syllable, preferred characters first or exclusively when !extended.
+unsigned read_pico_search_candidates(const char *pinyin, const char *preferred, bool extended,
+                                     unsigned skip, char out[][4], unsigned capacity);

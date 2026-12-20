@@ -62,3 +62,13 @@ const app_desc_t* app_device_info_page(void) {
 const app_desc_t* app_selftest_page(void) {
     return &app_selftest;
 }
+
+extern const app_desc_t app_gb;
+const app_desc_t* app_gb_page(void) {
+    return &app_gb;
+}
+
+extern const app_desc_t app_wallpaper;
+const app_desc_t* app_wallpaper_page(void) {
+    return &app_wallpaper;
+}

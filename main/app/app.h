@@ -13,8 +13,10 @@
  * 冻结：手势回调替代旧触摸回调；三键接管页须保留强刷与首页出口。
  * Frozen: Gesture callbacks replace legacy touch callbacks. Pages owning keys
  * must retain full refresh and Home exits.
- * 冻结：用户要求右下箭头直接回首页，返回逐层恢复切页来源和页码。
+ * 冻结：右下箭头直接回首页，返回逐层恢复切页来源和页码。
  * Frozen: The simplified footer goes straight Home or restores one page and its index at a time.
+ * 全屏游戏隐藏箭头时停用其热区，以免确认键误退。
+ * Hide the Home target with its arrow in fullscreen play to avoid unintended exits.
  */
 
 #pragma once
@@ -148,6 +150,9 @@ struct app_desc_s {
     /// 同一份实现挂多个 app 时用来区分（加速度计的读数页与诊断页共享绘制代码）。
     /// / Distinguishes views that share one implementation (IMU live vs lab).
     void* user;
+    /// 仅全屏接管三键的页面可在隐藏首页箭头时暂借热区。默认保留首页。
+    /// A fullscreen page owning the keys may reuse the hidden Home target. Default is visible.
+    bool (*home_arrow_visible)(void);
 };
 
 // 短按进休眠，短按回原页。关机单独手动触发，需要长按开机。

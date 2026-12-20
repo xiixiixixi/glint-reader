@@ -21,7 +21,7 @@
 #include "read_pico_pmu.h"
 #include "read_pico_sd.h"
 #include "ttf_font.h"
-#include "ui_kit.h"
+#include "wallpaper.h"
 
 static const char* TAG = "read_pico";
 
@@ -29,8 +29,6 @@ static const char* TAG = "read_pico";
 // Upper bound for EN to fall after power-down; the PMU drops it about 100 ms after acknowledging.
 #define HOST_EN_DROP_WAIT_MS 5000
 #define STANDBY_RETRIES 25
-
-extern const uint8_t lock_4bpp_bin_start[] asm("_binary_lock_4bpp_bin_start");
 
 static cst836u_handle_t s_tp;
 static sc7a20h_handle_t s_acc;
@@ -177,7 +175,7 @@ bool enter_lock_and_sleep(EpdiyHighlevelState* hl, int64_t* ignore_until_ms, boo
     if (read_pico_buzzer_score_busy()) (void)read_pico_buzzer_score_stop();
     // 睡前、醒后都沿用屏上参考帧，只需各刷一次。/ Keep the panel reference across standby so each transition needs a single refresh.
     const int64_t draw_started = esp_timer_get_time();
-    ui_draw_full_image(epd_hl_get_framebuffer(hl), lock_4bpp_bin_start);
+    wallpaper_draw_lock(epd_hl_get_framebuffer(hl));
     guard_draw_result(hl, update_display_full(hl));
     ESP_LOGI(TAG, "lock face drawn in %lld ms", (esp_timer_get_time() - draw_started) / 1000);
 

@@ -11,6 +11,25 @@
 #include <stdint.h>
 
 void app_settings_init(void);
+/// 旧版 0..9 保持原义，从 10 起对应卡上第 4 张及以后的文件。
+/// Preserve existing IDs 0..9. IDs 10 and above address SD files starting at 4.bin.
+enum { APP_WALLPAPER_DEFAULT = 2, APP_WALLPAPER_CLASSIC = 3, APP_WALLPAPER_CARD = 4, APP_WALLPAPER_COUNT = 10 };
+typedef enum {
+    WALL_FIXED, WALL_CYCLE, WALL_RANDOM, WALL_MODE_COUNT,
+} app_wallpaper_mode_t;
+static inline bool app_wallpaper_is_card(int index) {
+    return (index >= APP_WALLPAPER_CARD && index < APP_WALLPAPER_CARD + 3) || index >= APP_WALLPAPER_COUNT;
+}
+static inline int app_wallpaper_from_slot(int slot) {
+    return slot <= 3 ? APP_WALLPAPER_CARD + slot - 1 : APP_WALLPAPER_COUNT + slot - 4;
+}
+static inline int app_wallpaper_slot(int index) {
+    return index < APP_WALLPAPER_COUNT ? index - APP_WALLPAPER_CARD + 1 : index - APP_WALLPAPER_COUNT + 4;
+}
+int app_settings_wallpaper(void);
+app_wallpaper_mode_t app_settings_wallpaper_mode(void);
+/// 只在写入成功后切换。/ Only change the active selection after a successful commit.
+bool app_settings_set_wallpaper(int index, app_wallpaper_mode_t mode);
 /// 空路径表示固件内建字体；非空为 SD 上的 TTF。/ Empty path is the built-in font; non-empty is a TTF on the SD card.
 const char* app_settings_font_path(void);
 bool app_settings_set_font_path(const char* path);
