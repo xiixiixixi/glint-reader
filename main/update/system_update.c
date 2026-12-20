@@ -44,6 +44,9 @@ static const struct {
 #define AUTO_RETRY_SECONDS (6 * 3600)
 #define VALID_EPOCH_SECONDS 1600000000LL
 #define BLOCK 4096
+#define RELEASES_URL "https://github.com/xiixiixixi/glint-reader/releases/"
+#define CHECK_TIMEOUT_US (40 * US_PER_SEC)
+#define PROBE_TIMEOUT_US (6 * US_PER_SEC)
 
 typedef struct {
     int64_t checked;
@@ -96,7 +99,7 @@ static void load_cache(void) {
     int order;
     if (!update_version_compare(cache.release.version, system_update_version(), &order)) return;
     record_cache(&cache);
-    s_status.state = order > 0 ? UPDATE_AVAILABLE : UPDATE_CURRENT;
+    s_status.state = order > 0 ? UPDATE_AVAILABLE : UPDATE_IDLE;
 }
 
 static void save_cache(const update_release_t* release) {
@@ -130,18 +133,33 @@ static void set_state(system_update_state_t state, unsigned percent) {
     portEXIT_CRITICAL(&s_lock);
 }
 
-typedef struct { int status; char range[80]; } headers_t;
+typedef struct {
+    int status;
+    char range[80];
+    char version[UPDATE_VERSION_CAP];
+} headers_t;
 
 static esp_err_t header_event(esp_http_client_event_t* event) {
     headers_t* h = event->user_data;
     if (event->event_id == HTTP_EVENT_ON_STATUS_CODE) h->status = esp_http_client_get_status_code(event->client);
     if (event->event_id == HTTP_EVENT_ON_HEADER && strcasecmp(event->header_key, "Content-Range") == 0)
         snprintf(h->range, sizeof(h->range), "%s", event->header_value);
+    // 只取本仓库的正式版本号，不跟随跳转。/ Never follow a Location or use it as a download URL.
+    if (event->event_id == HTTP_EVENT_ON_HEADER && h->status == 302 && !strcasecmp(event->header_key, "Location")) {
+        const char prefix[] = RELEASES_URL "tag/";
+        const char* value = event->header_value;
+        if (!strncmp(value, prefix, sizeof(prefix) - 1)) {
+            const char* tag = value + sizeof(prefix) - 1;
+            int order;
+            if (strlen(tag) < sizeof(h->version) && update_version_compare(tag, system_update_version(), &order) && order >= 0)
+                strcpy(h->version, tag);
+        }
+    }
     return ESP_OK;
 }
 
 static esp_http_client_handle_t open_download(const char* url, headers_t* headers, size_t offset,
-                                               size_t expected_size) {
+                                               size_t expected_size, int64_t until) {
     *headers = (headers_t){0};
     const esp_http_client_config_t cfg = {
         .url = url, .crt_bundle_attach = esp_crt_bundle_attach, .disable_auto_redirect = true,
@@ -156,7 +174,7 @@ static esp_http_client_handle_t open_download(const char* url, headers_t* header
         snprintf(range, sizeof(range), "bytes=%u-", (unsigned)offset);
         esp_http_client_set_header(http, "Range", range);
     }
-    int64_t deadline = esp_timer_get_time() + 15 * US_PER_SEC;
+    int64_t deadline = until ? until : esp_timer_get_time() + 15 * US_PER_SEC;
     esp_err_t err;
     do {
         if (atomic_load(&s_job.cancel) || esp_timer_get_time() >= deadline) goto fail;
@@ -164,7 +182,7 @@ static esp_http_client_handle_t open_download(const char* url, headers_t* header
         if (err == ESP_ERR_HTTP_EAGAIN) vTaskDelay(pdMS_TO_TICKS(40));
     } while (err == ESP_ERR_HTTP_EAGAIN);
     if (err != ESP_OK) goto fail;
-    deadline = esp_timer_get_time() + 15 * US_PER_SEC;
+    if (!until) deadline = esp_timer_get_time() + 15 * US_PER_SEC;
     int64_t length;
     do {
         if (atomic_load(&s_job.cancel) || esp_timer_get_time() >= deadline) goto fail;
@@ -172,6 +190,10 @@ static esp_http_client_handle_t open_download(const char* url, headers_t* header
         if (length == -ESP_ERR_HTTP_EAGAIN) vTaskDelay(pdMS_TO_TICKS(80));
     } while (length == -ESP_ERR_HTTP_EAGAIN);
     if (length < 0) goto fail;
+    if (!strcmp(url, RELEASES_URL "latest")) {
+        if (headers->status == 302 && headers->version[0]) return http;
+        goto fail;
+    }
     if (headers->status == 206 && offset) {
         char range[80];
         snprintf(range, sizeof(range), "bytes %u-%u/%u", (unsigned)offset,
@@ -188,8 +210,8 @@ fail:
     return NULL;
 }
 
-static int read_block(esp_http_client_handle_t http, void* dest, size_t cap) {
-    int64_t deadline = esp_timer_get_time() + 12 * US_PER_SEC;
+static int read_block(esp_http_client_handle_t http, void* dest, size_t cap, int64_t deadline) {
+    if (!deadline) deadline = esp_timer_get_time() + 12 * US_PER_SEC;
     while (!atomic_load(&s_job.cancel) && esp_timer_get_time() < deadline) {
         const int got = esp_http_client_read(http, dest, cap);
         if (got != -ESP_ERR_HTTP_EAGAIN) return got;
@@ -198,17 +220,18 @@ static int read_block(esp_http_client_handle_t http, void* dest, size_t cap) {
     return -1;
 }
 
-static system_update_state_t read_manifest(unsigned source, update_release_t* release) {
+static system_update_state_t read_manifest(unsigned source, const char* tag, update_release_t* release, int64_t deadline) {
     char url[160];
-    snprintf(url, sizeof(url), "%s%s", sources[source].base, sources[source].manifest);
+    if (tag) snprintf(url, sizeof(url), "%sfirmware/%s/update.json", sources[source].base, tag);
+    else snprintf(url, sizeof(url), "%s%s", sources[source].base, sources[source].manifest);
     headers_t headers;
-    esp_http_client_handle_t http = open_download(url, &headers, 0, 0);
+    esp_http_client_handle_t http = open_download(url, &headers, 0, 0, deadline);
     if (!http) return UPDATE_NETWORK_ERROR;
     char* body = malloc(2049);
     size_t size = 0;
     int got = 0;
     if (body) {
-        while (size < 2049 && (got = read_block(http, body + size, 2049 - size)) > 0) {
+        while (size < 2049 && (got = read_block(http, body + size, 2049 - size, deadline)) > 0) {
             size += (size_t)got;
             if (esp_http_client_is_complete_data_received(http)) break;
         }
@@ -219,7 +242,7 @@ static system_update_state_t read_manifest(unsigned source, update_release_t* re
     if (complete) {
         bool valid = update_manifest_parse(body, size, release);
         int order;
-        if (!valid) state = UPDATE_VERIFY_ERROR;
+        if (!valid || (tag && strcmp(release->version, tag))) state = UPDATE_VERIFY_ERROR;
         else if (!update_version_compare(release->version, system_update_version(), &order)) state = UPDATE_UNSUPPORTED;
         else state = order > 0 ? UPDATE_AVAILABLE : UPDATE_CURRENT;
     }
@@ -231,18 +254,39 @@ static system_update_state_t read_manifest(unsigned source, update_release_t* re
 // Never replace a known release by an older mirror response or different bytes for the same version.
 static system_update_state_t fetch_manifest(update_release_t* release, unsigned* source_out) {
     system_update_state_t best = UPDATE_NETWORK_ERROR;
-    bool rejected = false, matching_current = false;
-    for (unsigned i = 0; i < SOURCE_COUNT && !atomic_load(&s_job.cancel); ++i) {
+    bool rejected = false;
+    const int64_t start = esp_timer_get_time();
+    const int64_t until = start + CHECK_TIMEOUT_US;
+    headers_t hint;
+    esp_http_client_handle_t http = open_download(RELEASES_URL "latest", &hint, 0, 0, start + PROBE_TIMEOUT_US);
+    if (http) esp_http_client_cleanup(http);
+    else hint.version[0] = 0;
+
+    // 优先读取独立版本清单，发布同步期间仍可用原地址。/ Fall back to the rolling manifests during propagation.
+    // 下载时发布页可能断线，最后仍可按已选版本重取清单并核对摘要。
+    // During an outage, revalidate the selected offer against its pinned manifest as a last resort.
+    const char* retry_tag = !hint.version[0] && s_job.install && newer(s_job.release.version) ? s_job.release.version : NULL;
+    unsigned count = (hint.version[0] || retry_tag) ? 2 * SOURCE_COUNT : SOURCE_COUNT;
+    for (unsigned attempt = 0; attempt < count && !atomic_load(&s_job.cancel); ++attempt) {
+        int64_t now = esp_timer_get_time();
+        if (now >= until) break;
+        int64_t deadline = now + PROBE_TIMEOUT_US;
+        unsigned i = attempt % SOURCE_COUNT;
+        const char* tag = attempt < SOURCE_COUNT ? (hint.version[0] ? hint.version : NULL) : retry_tag;
         update_release_t candidate = {0};
-        system_update_state_t state = read_manifest(i, &candidate);
+        system_update_state_t state = read_manifest(i, tag, &candidate, deadline < until ? deadline : until);
         if (state == UPDATE_UNSUPPORTED) return state;
         if (state != UPDATE_CURRENT && state != UPDATE_AVAILABLE) {
             if (state == UPDATE_VERIFY_ERROR) rejected = true;
-            if (state == UPDATE_NETWORK_ERROR && sources[i].publisher && matching_current) break;
             continue;
         }
         int current_order;
         if (!update_version_compare(candidate.version, system_update_version(), &current_order) || current_order < 0) continue;
+        int published_order;
+        if (hint.version[0] && update_version_compare(candidate.version, hint.version, &published_order) && published_order < 0)
+            continue;
+        // 加速节点会共用旧数据。/ A cached mirror alone cannot confirm that the installed version is current.
+        if (state == UPDATE_CURRENT && !hint.version[0] && !sources[i].publisher) continue;
         int cache_order = 1;
         if (s_job.release.version[0] && update_version_compare(candidate.version, s_job.release.version, &cache_order)) {
             if (cache_order < 0) continue;
@@ -253,14 +297,12 @@ static system_update_state_t fetch_manifest(update_release_t* release, unsigned*
             }
         }
         bool same = (best == UPDATE_CURRENT || best == UPDATE_AVAILABLE) && !strcmp(candidate.version, release->version);
-        if (state == UPDATE_CURRENT && same) matching_current = true;
         *release = candidate;
         *source_out = i;
         best = state;
         // 新发现的版本或用户刚选定的版本可以直接使用。/ A newly discovered or explicitly selected offer needs no further probe.
-        if (state == UPDATE_AVAILABLE && (cache_order > 0 || s_job.install || same)) break;
-        // 两个 CDN 节点可能共用旧缓存；报告已最新前再向发布站核对。/ CDN mirrors may share stale data. Ask the publisher before confirming no update.
-        if (state == UPDATE_CURRENT && sources[i].publisher) break;
+        if (state == UPDATE_AVAILABLE && (tag || cache_order > 0 || s_job.install || same)) break;
+        if (state == UPDATE_CURRENT && hint.version[0]) break;
     }
     if (best == UPDATE_NETWORK_ERROR && rejected) return UPDATE_VERIFY_ERROR;
     return best;
@@ -277,13 +319,13 @@ static system_update_state_t receive_image(const update_release_t* release, esp_
         snprintf(url, sizeof(url), "%sfirmware/%s/Read_Pico.bin", sources[source].base, release->version);
         headers_t headers;
         unsigned initial = offset;
-        esp_http_client_handle_t http = open_download(url, &headers, offset, release->size);
+        esp_http_client_handle_t http = open_download(url, &headers, offset, release->size, 0);
         if (!http) { ++stalled; continue; }
         ESP_LOGI(TAG, "image source %u, offset %u, HTTP %d", source + 1, offset, headers.status);
         unsigned position = headers.status == 206 ? offset : 0;
         system_update_state_t result = UPDATE_NETWORK_ERROR;
         int got;
-        while ((got = read_block(http, block, BLOCK)) > 0) {
+        while ((got = read_block(http, block, BLOCK, 0)) > 0) {
             if ((unsigned)got > release->size - position) break;
             // 镜像忽略 Range 时从完整响应跳过已写前缀。/ A full response may safely skip the already-written prefix.
             unsigned skip = offset - position;

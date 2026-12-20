@@ -41,7 +41,7 @@ jobs:
             mkdir -p "device-update/firmware/$version"
             cp _site/update.json device-update/
             cp "_site/firmware/$version/Read_Pico.bin" "device-update/firmware/$version/"
-            cp tools/publish_update_mirror.py device-update/
+            cp tools/publish_update_mirror.py tools/verify_update_sources.py device-update/
           fi
       - uses: actions/upload-artifact@v4
         if: steps.device.outputs.version != ''
@@ -73,7 +73,7 @@ jobs:
       actions: read
       contents: write
     steps:
-      - name: Publish the verified image and refresh the CDN manifests
+      - name: Publish the verified image and manifests
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.assemble.outputs.device_version }}
@@ -90,10 +90,18 @@ jobs:
             git -C mirror commit -m "Publish device update $VERSION"
             git -C mirror -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/updates
           fi
-          for path in update.json stable/update.json; do
-            if test -f "mirror/$path"; then
-              curl --fail --silent --show-error --connect-timeout 8 --max-time 20 --retry 2 \
-                "https://purge.jsdelivr.net/gh/$GITHUB_REPOSITORY@updates/$path" ||
-                echo "::warning::Could not refresh CDN cache for $path"
-            fi
-          done
+  verify:
+    needs: [deploy, mirror]
+    if: ${{ !cancelled() && needs.mirror.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: device-update
+          path: device-update
+      - name: Refresh caches and verify the public device downloads
+        working-directory: device-update
+        run: python3 verify_update_sources.py

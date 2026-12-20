@@ -40,9 +40,14 @@ def publish(site, mirror):
             raise ValueError("This published version already has a different manifest")
     if output.exists() and hashlib.sha256(output.read_bytes()).hexdigest() != digest:
         raise ValueError("A published image is immutable")
+    pinned = output.with_name("update.json")
+    if pinned.exists() and json.loads(pinned.read_bytes()) != release:
+        raise ValueError("A published version manifest is immutable")
     output.parent.mkdir(parents=True, exist_ok=True)
     if not output.exists():
         shutil.copyfile(site / path, output)
+    if not pinned.exists():
+        pinned.write_bytes(manifest)
     stable.write_bytes(manifest)
     # 旧版仍使用根路径，备用渠道从 0.3.1 起使用独立固定入口。
     # Keep the original root endpoint. The CDN fallback starts at a fresh stable path in 0.3.1.

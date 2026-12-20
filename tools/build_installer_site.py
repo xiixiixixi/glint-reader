@@ -122,6 +122,12 @@ def write_firmware(target, tag, package):
     manifest = {"version": tag, "chipFamily": "ESP32-S3",
                 "layout": "ota-v1" if has_ota else "factory", "parts": parts}
     (firmware / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    if has_ota:
+        app = next(part for part in parts if part["offset"] == 0x10000)
+        (firmware / "update.json").write_text(json.dumps({
+            "board": "read-pico-esp32s3", "version": tag,
+            "size": app["size"], "sha256": app["sha256"],
+        }, indent=2) + "\n", encoding="utf-8")
     return manifest
 
 
@@ -144,7 +150,7 @@ def build(args):
     fonts.mkdir(exist_ok=True)
     for name in ("ChillDuanSansVF.ttf", "OFL.txt"):
         shutil.copyfile(source_font / name, fonts / name)
-    # 网页按版本分目录，在线更新始终只指向最新版。 / Only the latest release owns the update feed.
+    # 根目录只指向最新版。 / Only the latest release owns the root update feed.
     manifest = write_firmware(target, args.tag, args.firmware)
     tags = [args.tag]
     if args.include_history:
@@ -154,11 +160,7 @@ def build(args):
     shutil.copyfile(target / "firmware" / args.tag / "manifest.json", target / "manifest.json")
     update = target / "update.json"
     if manifest["layout"] == "ota-v1":
-        app = next(part for part in manifest["parts"] if part["offset"] == 0x10000)
-        update.write_text(json.dumps({
-            "board": "read-pico-esp32s3", "version": args.tag,
-            "size": app["size"], "sha256": app["sha256"],
-        }, indent=2) + "\n", encoding="utf-8")
+        shutil.copyfile(target / "firmware" / args.tag / "update.json", update)
     else:
         update.unlink(missing_ok=True)
     options = "".join(
