@@ -40,6 +40,9 @@ def refresh(path):
     try:
         reply = json.loads(fetch("https://purge.jsdelivr.net" + path, retries=2))
         detail = reply["paths"][path]
+        if detail["throttled"] is True:
+            print(f"::warning::刷新请求已被限流 {path}")
+            return "被限流"
         providers = detail["providers"]
         if (reply["status"] == "finished" and detail["throttled"] is False and providers
                 and all(ok is True for ok in providers.values())):
@@ -82,8 +85,11 @@ def verify(repo, expected):
            for name in ("gcore", "testingcf", "fastly")},
     }
     lines = [f"## {version} 在线升级核验", "", "以下结果仅代表本次发布节点。", ""]
-    for path in sorted({"update.json", alias}):
-        lines.append(f"- {path} 刷新请求{refresh(branch + path)}")
+    if os.environ.get("REFRESH_CACHE") == "true":
+        for path in sorted({"update.json", alias}):
+            lines.append(f"- {path} 刷新请求{refresh(branch + path)}")
+    else:
+        lines.append("- 固件未变，跳过刷新，仍核验各入口。")
 
     # 刷新服务的回执不能代替下载核验。/ A purge receipt cannot confirm what a reader gets.
     urls = {}

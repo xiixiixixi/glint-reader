@@ -31,6 +31,9 @@ class UpdateMirrorTest(TestCase):
         status = {"throttled": False, "providers": {"CF": True, "FY": True}}
         fetch.return_value = json.dumps({"status": "finished", "paths": {path: status}})
         self.assertEqual(refresh(path), "已受理")
+        fetch.return_value = json.dumps({"status": "finished", "paths": {path: {"throttled": True}}})
+        with patch("builtins.print"):
+            self.assertEqual(refresh(path), "被限流")
         with TemporaryDirectory() as temp:
             app = make_site(Path(temp), "v0.4.0")
             manifest = (Path(temp) / "update.json").read_bytes()

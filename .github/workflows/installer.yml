@@ -3,6 +3,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      refresh_cache:
+        description: 即使固件未变也手动刷新旧版更新入口
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -72,8 +77,11 @@ jobs:
     permissions:
       actions: read
       contents: write
+    outputs:
+      changed: ${{ steps.publish.outputs.changed }}
     steps:
       - name: Publish the verified image and manifests
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.assemble.outputs.device_version }}
@@ -86,6 +94,9 @@ jobs:
           git -C mirror config user.name 'github-actions[bot]'
           git -C mirror config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git -C mirror add --all
+          if ! git -C mirror diff --cached --quiet -- update.json stable/update.json; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
           if ! git -C mirror diff --cached --quiet; then
             git -C mirror commit -m "Publish device update $VERSION"
             git -C mirror -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/updates
@@ -104,4 +115,6 @@ jobs:
           path: device-update
       - name: Refresh caches and verify the public device downloads
         working-directory: device-update
+        env:
+          REFRESH_CACHE: ${{ github.event_name == 'release' || needs.mirror.outputs.changed == 'true' || inputs.refresh_cache == true }}
         run: python3 verify_update_sources.py
