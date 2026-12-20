@@ -25,10 +25,15 @@ a { color: inherit; text-underline-offset: .25em; }
 }
 .hero-content { z-index: 1; }
 .version { margin: 0 0 23px; color: var(--accent); font-size: 14px; font-weight: 650; }
-.version span { padding: 0 .28em; }
+.version select {
+  min-width: 0; color: inherit; background-color: #ffffffad; border: 1px solid #c9c8dc;
+  border-radius: 8px; font: inherit; padding: 7px 8px; cursor: pointer;
+}
+.version select:hover:enabled { border-color: var(--accent); }
+.version select:disabled { opacity: .7; cursor: default; }
 h1 { font-size: clamp(48px, 6.5vw, 72px); letter-spacing: -.085em; line-height: 1.03; margin: 0; }
 .period { color: var(--accent); }
-.lead { max-width: 37ch; font-size: 16px; line-height: 1.85; margin: 23px 0 26px; }
+.lead { white-space: pre-line; max-width: 37ch; font-size: 16px; line-height: 1.85; margin: 23px 0 26px; }
 .cat { width: min(100%, 340px); height: auto; justify-self: end; mix-blend-mode: multiply; }
 .controls { max-width: 365px; }
 .lead[hidden] + .controls { margin-top: 24px; }

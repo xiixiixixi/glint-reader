@@ -8,7 +8,7 @@
   <meta name="description" content="用一根数据线，在浏览器里为小纸 Pico 安装 Glint 微光阅读固件。">
   <title>给小纸安装微光 · Glint</title>
   <link rel="icon" href="./cat.webp?v={{VERSION}}" type="image/webp">
-  <link rel="stylesheet" href="./style.css?v={{VERSION}}">
+  <link rel="stylesheet" href="./style.css?v={{VERSION}}-versions">
   <link rel="stylesheet" href="./showcase.css?v={{VERSION}}">
   <link rel="stylesheet" href="./dialogs.css?v={{VERSION}}">
   <link rel="stylesheet" href="./controls.css?v={{VERSION}}">
@@ -17,7 +17,7 @@
   <script defer src="./controls.js?v={{VERSION}}"></script>
   <script defer src="./games.js?v={{VERSION}}"></script>
   <script defer src="./wallpaper.js?v={{VERSION}}"></script>
-  <script type="module" src="./install.js?v={{VERSION}}"></script>
+  <script type="module" src="./install.js?v={{VERSION}}-versions"></script>
 </head>
 <body>
   <div class="page">
@@ -32,9 +32,12 @@
     <main>
       <section class="hero" aria-labelledby="title">
         <div class="hero-content">
-          <p class="version">小纸 Pico 阅读固件 <span>·</span> {{VERSION}}</p>
+          <div class="version">
+            <label for="firmwareVersion">固件版本</label>
+            <select id="firmwareVersion" autocomplete="off" aria-describedby="firmwareHint" disabled>{{FIRMWARE_OPTIONS}}</select>
+          </div>
           <h1 id="title">给小纸<br>装上微光<span class="period">。</span></h1>
-          <p class="lead">微信读书和本地阅读都能记住进度。<br>换张壁纸，或玩一局掌机游戏。</p>
+          <p class="lead" id="firmwareHint" aria-live="polite">微信读书和本地阅读都能记住进度。<br>换张壁纸，或玩一局掌机游戏。</p>
           <div class="controls">
             <div class="actions">
               <button type="button" id="install" data-version="{{VERSION}}" disabled>安装固件 <span aria-hidden="true">→</span></button>
@@ -91,13 +94,13 @@
         </section>
         <section>
           <h2>装好以后</h2>
-          <p>等小纸重启回到首页再拔线。{{FONT_INSTRUCTIONS}}{{UPDATE_INSTRUCTIONS}}</p>
+          <p>等小纸重启回到首页再拔线。<span id="onlineFont">连上无线网后，在「设置 → 字体」下载完整中文字库。</span><span id="offlineFont" hidden><a href="https://github.com/xiixiixixi/glint-reader/releases/download/v0.1.0/Glint-fonts.zip">下载字库</a>，解压后把字体文件夹放到存储卡根目录。</span><span id="updateGuide">以后可在「设置 → 系统更新」升级。</span></p>
         </section>
       </section>
     </main>
     <footer>
       <a href="https://github.com/xiixiixixi/glint-reader/blob/main/docs/INSTALL.md">安装帮助</a>
-      <a href="https://github.com/xiixiixixi/glint-reader/releases/tag/{{VERSION}}">下载固件包</a>
+      <a id="firmwareDownload" href="https://github.com/xiixiixixi/glint-reader/releases/tag/{{VERSION}}">下载固件包</a>
       <a href="https://github.com/espressif/esptool-js">刷写工具</a>
       <a href="./third-party.txt">开源许可</a>
       <a href="https://github.com/xiixiixixi/glint-reader/releases">历史版本</a>

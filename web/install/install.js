@@ -1,6 +1,29 @@
 const button = document.querySelector("#install");
 const status = document.querySelector("#status");
 const progress = document.querySelector("#progress");
+const picker = document.querySelector("#firmwareVersion");
+const canInstall = window.isSecureContext && typeof navigator.serial?.requestPort === "function";
+
+function selectFirmware() {
+  const version = picker.value;
+  const factory = ["v0.1.0", "v0.2.0", "v0.2.1"].includes(version);
+  const readingOnly = factory || version.startsWith("v0.3.");
+  button.dataset.version = version;
+  document.querySelector("#firmwareDownload").href =
+    "https://github.com/xiixiixixi/glint-reader/releases/tag/" + version;
+  document.querySelector("#firmwareHint").textContent = readingOnly
+    ? "此版不支持游戏和自定义壁纸。\n" + (factory ? "升级需用数据线。" : "可在小纸上在线升级。")
+    : "微信读书和本地阅读都能记住进度。\n换张壁纸，或玩一局掌机游戏。";
+  document.querySelector("#onlineFont").hidden = version === "v0.1.0";
+  document.querySelector("#offlineFont").hidden = version !== "v0.1.0";
+  document.querySelector("#updateGuide").textContent = factory
+    ? "升级时请用数据线连接电脑，选择最新固件。"
+    : "以后可在「设置 → 系统更新」升级。";
+  progress.hidden = true;
+  const hint = readingOnly ? "游戏和壁纸需要微光 v0.4.0 或更高版本。" : "已装新版可直接导入游戏和壁纸。";
+  show(canInstall ? "用数据线连接小纸。" + hint
+    : "请在电脑上用 Chrome（谷歌浏览器）或 Edge（微软浏览器）打开本页，再用数据线连接小纸。");
+}
 
 function show(message, error = false) {
   status.textContent = message;
@@ -23,8 +46,7 @@ async function fetchFile(path) {
   return response;
 }
 
-async function readFirmware() {
-  const version = button.dataset.version;
+async function readFirmware(version = button.dataset.version) {
   const manifest = await (await fetchFile(`./firmware/${version}/manifest.json`)).json();
   if (manifest.version !== version || manifest.chipFamily !== "ESP32-S3") throw new Error("Version mismatch");
   const spans = [[0, 0x8000, "bootloader.bin"], [0x8000, 0x9000, "partition-table.bin"],
@@ -55,7 +77,9 @@ async function readFirmware() {
 }
 
 async function install() {
-  const imports = document.querySelectorAll("#import, #showWall, #learnKeys, #personalize");
+  // 先固定版本，避免配对或写入途中更换安装文件。 / Pin the version before pairing.
+  const version = picker.value;
+  const imports = document.querySelectorAll("#firmwareVersion, #import, #showWall, #learnKeys, #personalize");
   const available = Array.from(imports).filter(control => !control.disabled);
   button.disabled = true;
   for (const control of available) control.disabled = true;
@@ -68,9 +92,9 @@ async function install() {
   try {
     show("请选中小纸的 USB JTAG/serial（调试串口），然后点「连接」。");
     const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a, usbProductId: 0x1001 }] });
-    show("正在下载并核对固件…");
+    show(`正在下载并核对 ${version}…`);
     guidance = "固件文件未能完整下载。请检查网络，刷新本页再试。";
-    const [{ Transport, ESPLoader }, parts] = await Promise.all([import("./vendor/esptool.js"), readFirmware()]);
+    const [{ Transport, ESPLoader }, parts] = await Promise.all([import("./vendor/esptool.js"), readFirmware(version)]);
 
     show("正在识别小纸，设备可能会重启一次…");
     guidance = "连接小纸失败。请关闭占用设备的其他窗口，重新连接数据线，再试一次。";
@@ -97,7 +121,7 @@ async function install() {
         if (percent !== previousPercent) {
           previousPercent = percent;
           progress.value = percent;
-          show(`正在写入 ${percent}% ，请保持连接。`);
+          show(`正在写入 ${version} · ${percent}%，请保持连接。`);
         }
       },
     });
@@ -110,9 +134,9 @@ async function install() {
     progress.value = 100;
     try {
       await restartReader(loader);
-      show("安装完成。小纸正在重启，看到黑猫和首页后就可以拔线。");
+      show(`${version} 安装完成。等小纸重启回到首页再拔线。`);
     } catch {
-      show("固件已写入并校验通过。请断开数据线，重新开启小纸。");
+      show(`${version} 已写入并校验通过。请断开数据线，重新开启小纸。`);
     }
   } catch (error) {
     if (canRestart) {
@@ -134,11 +158,13 @@ async function install() {
   }
 }
 
-if (window.isSecureContext && typeof navigator.serial?.requestPort === "function") {
+picker.selectedIndex = 0;
+picker.disabled = false;
+picker.addEventListener("change", selectFirmware);
+selectFirmware();
+if (canInstall) {
   button.disabled = false;
-  show("用数据线连接小纸。已装新版可直接导入游戏和壁纸。");
   button.addEventListener("click", install);
 } else {
   button.hidden = true;
-  show("请在电脑上用 Chrome（谷歌浏览器）或 Edge（微软浏览器）打开本页，再用数据线连接小纸。");
 }
