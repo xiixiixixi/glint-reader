@@ -1,6 +1,7 @@
 const button = document.querySelector("#install");
 const status = document.querySelector("#status");
 const progress = document.querySelector("#progress");
+const thanks = document.querySelector("#thanks");
 const picker = document.querySelector("#firmwareVersion");
 const canInstall = window.isSecureContext && typeof navigator.serial?.requestPort === "function";
 
@@ -8,24 +9,27 @@ function selectFirmware() {
   const version = picker.value;
   const factory = ["v0.1.0", "v0.2.0", "v0.2.1"].includes(version);
   const readingOnly = factory || version.startsWith("v0.3.");
+  const supportsFonts = !readingOnly && version !== "v0.4.0";
   button.dataset.version = version;
   document.querySelector("#firmwareDownload").href =
     "https://github.com/xiixiixixi/glint-reader/releases/tag/" + version;
   document.querySelector("#firmwareHint").textContent = readingOnly
     ? "此版不支持游戏和自定义壁纸。\n" + (factory ? "升级需用数据线。" : "可在小纸上在线升级。")
-    : "微信读书和本地阅读都能记住进度。\n换张壁纸，或玩一局掌机游戏。";
+    : "微信读书和本地阅读都能记住进度。\n" + (supportsFonts
+      ? "换字体、换壁纸，玩一局掌机游戏。"
+      : "换张壁纸，或玩一局掌机游戏。");
   document.querySelector("#onlineFont").hidden = version === "v0.1.0";
   document.querySelector("#offlineFont").hidden = version !== "v0.1.0";
   document.querySelector("#updateGuide").textContent = factory
     ? "升级时请用数据线连接电脑，选择最新固件。"
     : "以后可在「设置 → 系统更新」升级。";
   progress.hidden = true;
-  const hint = readingOnly ? "游戏和壁纸需要微光 v0.4.0 或更高版本。" : "已装新版可直接导入游戏和壁纸。";
-  show(canInstall ? "用数据线连接小纸。" + hint
+  show(canInstall ? "用数据线配对小纸，版本符合即可导入。"
     : "请在电脑上用 Chrome（谷歌浏览器）或 Edge（微软浏览器）打开本页，再用数据线连接小纸。");
 }
 
 function show(message, error = false) {
+  thanks.hidden = true;
   status.textContent = message;
   status.toggleAttribute("data-error", error);
 }
@@ -79,7 +83,7 @@ async function readFirmware(version = button.dataset.version) {
 async function install() {
   // 先固定版本，避免配对或写入途中更换安装文件。 / Pin the version before pairing.
   const version = picker.value;
-  const imports = document.querySelectorAll("#firmwareVersion, #import, #showWall, #learnKeys, #personalize");
+  const imports = document.querySelectorAll("#firmwareVersion, #import, #showWall, #showFont, #learnKeys, #personalize");
   const available = Array.from(imports).filter(control => !control.disabled);
   button.disabled = true;
   for (const control of available) control.disabled = true;
@@ -135,6 +139,7 @@ async function install() {
     try {
       await restartReader(loader);
       show(`${version} 安装完成。等小纸重启回到首页再拔线。`);
+      thanks.hidden = false;
     } catch {
       show(`${version} 已写入并校验通过。请断开数据线，重新开启小纸。`);
     }

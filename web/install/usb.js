@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 只通过运行中的微光读写游戏和壁纸，不操作复位脚或固件分区。
+// 只通过运行中的微光传输游戏、壁纸和字体，不操作复位脚或固件分区。
 // Talk to the running firmware only. Never toggle boot signals or access flash partitions.
 (()=>{
   'use strict';
@@ -11,6 +11,11 @@
   const validSize=n=>Number.isInteger(n)&&n>=32768&&n<=2097152&&!(n&(n-1));
   const validName=name=>typeof name==='string'&&name.length>0&&encoder.encode(name).length<=60&&
     !/[\x00-\x1f\x7f/\\:*?"<>|\u202a-\u202e\u2066-\u2069]|\.\.|^[. ]|[. ]$/.test(name);
+  const fontMaxBytes=32*1024*1024;
+  const reservedFont=name=>/^(builtin|ChillDuanSansVF)\.ttf$/i.test(name);
+  const validListedFont=name=>typeof name==='string'&&/^.+\.ttf$/i.test(name)&&!reservedFont(name)&&
+    encoder.encode(name).length<=120&&
+    !/[\x00-\x1f\x7f-\x9f/\\:*?"<>|\u202a-\u202e\u2066-\u2069]|\.\.|^[. ]| \.ttf$/i.test(name);
   const messages={
     NO_CARD:'小纸没有识别到存储卡。请插好存储卡，重启小纸后再连接。',
     BUSY:'小纸正忙。请回到小纸首页，松开屏幕后再点「配对小纸」。',
@@ -26,6 +31,13 @@
     WALL_INVALID:'请使用宽 684、高 1216 像素的灰度壁纸。',
     WALL_VERIFY:'未能核对小纸上的壁纸。请先在小纸上查看是否已保存，再决定是否重试。',
     WALL_CHANGED:'壁纸库有变化，已停止写入，原图已保留。',
+    FONT_VERSION:'当前固件不支持有线导入字体。写入需要微光 0.4.1 或更高版本。',
+    FONT_LIST:'字体清单不完整，请重新配对小纸。',
+    FONT_NAME:'请用简短的字体文件名，最多 20 个汉字或 60 个英文字母，不含特殊符号。',
+    FONT_RESERVED:'这是预置字体的名称，不能覆盖。请更改文件名。',
+    FONT_FORMAT:'请选择完整的 .ttf 字体文件，单个不超过 32 兆。纯点阵字体暂不支持。',
+    FONT_VERIFY:'没能核对存储卡上的字体，请重新配对后检查清单。',
+    FONT_EXISTS:'小纸已有同名字体，原文件已保留。',
     NO_SERIAL:'请用电脑上的谷歌浏览器或微软浏览器打开本页。',
     CANCELLED:'没有选择小纸，已取消连接。',
     OPEN:'无法打开小纸。请关闭其他占用小纸的网页或程序，再重新连接。',
@@ -161,7 +173,17 @@
        new Set(games.map(g=>g.id)).size!==games.length)throw error('LIST');
     connection.wallpaperNext=next;
     connection.wallpaperCount=count;
+    // 字体功能独立协商，旧版或异常字体清单不妨碍游戏和壁纸。
+    // Negotiate fonts independently so legacy or incomplete responses still allow other imports.
+    const files=data.fonts;
+    connection.fonts=undefined;
+    if(features.fonts===1){
+      const complete=!data.fontListError&&features.fontLimit===24&&Array.isArray(files)&&files.length<=features.fontLimit&&
+        files.every(validListedFont)&&new Set(files.map(f=>f.toLowerCase())).size===files.length;
+      connection.fonts=complete?{fonts:files.slice(),fontLimit:features.fontLimit}:{fontListError:true};
+    }
     return {firmware,gameLimit:features.gameLimit,wallpaperNext:next,wallpaperCount:count,
+      ...connection.fonts,
       games:games.map(({id,name,size})=>({id,name,size}))};
   }
 
@@ -175,16 +197,67 @@
   function progress(report){
     return (pct,text)=>{try{report?.(pct,text)}catch{}};
   }
-  async function transfer(connection,header,bytes,show){
+  async function transfer(connection,header,bytes,show,verifyMs=60000){
     const token=nonce();
+    let previous=-1;
     let reply=await command(connection,header,15000,token);
     for(let offset=0;offset<bytes.length;offset+=8192){
       if(reply!=='SEND '+offset)throw error('PROTOCOL');
       const chunk=bytes.subarray(offset,offset+8192),last=offset+chunk.length===bytes.length;
-      show(Math.floor(90*offset/bytes.length),'正在通过数据线写入小纸…');
-      reply=await exchange(connection,token,chunk,last?60000:12000);
+      const percent=Math.floor(90*offset/bytes.length);
+      if(previous!==percent)show(percent,'正在通过数据线写入小纸…');
+      previous=percent;
+      reply=await exchange(connection,token,chunk,last?verifyMs:12000);
     }
     return reply;
+  }
+  // 只在浏览器预检表目录，实际字形和文件完整性仍由小纸核对。
+  // Preflight the table directory locally. The reader checks the stored file independently.
+  function validateFont(name,bytes){
+    if(typeof name!=='string'||!/^.+\.ttf$/i.test(name))throw error('FONT_FORMAT');
+    if(reservedFont(name))throw error('FONT_RESERVED');
+    const stem=name.slice(0,-4);
+    if(!validName(stem)||/[\u0080-\u009f]/.test(stem))throw error('FONT_NAME');
+    if(!(bytes instanceof Uint8Array)||bytes.length<12||bytes.length>fontMaxBytes)throw error('FONT_FORMAT');
+    const data=new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
+    const count=data.getUint16(4),end=12+count*16;
+    if(![0x00010000,0x74727565].includes(data.getUint32(0))||count>128||end>bytes.length)
+      throw error('FONT_FORMAT');
+    const required=new Set(['head','hhea','hmtx','maxp','cmap','loca','glyf']);
+    for(let i=12;i<end;i+=16){
+      const start=data.getUint32(i+8),size=data.getUint32(i+12);
+      if(start<end||start+size>bytes.length)throw error('FONT_FORMAT');
+      if(size)required.delete(String.fromCharCode(...bytes.subarray(i,i+4)));
+    }
+    if(required.size)throw error('FONT_FORMAT');
+    return stem;
+  }
+  async function font(connection,name,bytes,report){
+    const before=connection.fonts;
+    if(!before)throw error('FONT_VERSION');
+    if(before.fontListError)throw error('FONT_LIST');
+    const stem=validateFont(name,bytes),key=name.toLowerCase();
+    if(before.fonts.some(other=>other.toLowerCase()===key))throw error('FONT_EXISTS');
+    if(before.fonts.length>=before.fontLimit)throw error('FULL');
+    const show=progress(report);
+    show(0,'正在检查字体…');
+    const id=hex(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)));
+    const header='FONT '+id+' '+bytes.length+' '+hex(encoder.encode(stem));
+    let reply;
+    try{reply=await transfer(connection,header,bytes,show,120000)}
+    catch(e){
+      if(e.code==='CONFLICT')throw error('FONT_EXISTS');
+      if(e.code==='INVALID'||e.code==='UNSUPPORTED')throw error('FONT_FORMAT');
+      if(e.code==='VERIFY')throw error('FONT_VERIFY');
+      throw e;
+    }
+    show(95,'正在核对字体清单…');
+    if(reply!=='OK '+id)throw error('FONT_VERIFY');
+    const state=await inventory(connection).catch(()=>{throw error('FONT_VERIFY')});
+    if(state.fonts?.length!==before.fonts.length+1||!state.fonts.some(f=>f.toLowerCase()===key))
+      throw error('FONT_VERIFY');
+    show(100,'字体已写入并核对。');
+    return state;
   }
   async function wallpaper(connection,slot,bytes,report){
     const {wallpaperNext:next,wallpaperCount:count}=connection;
@@ -242,5 +315,6 @@
   }
   async function connect(connection){return inventory(connection||await open())}
   window.glintUsb={get connected(){return !!current?.port},connect:action(connect),close,
+    fontMaxBytes,validateFont,font:action(font),
     put:action(put),wallpaper:action(wallpaper),remove:action(remove)};
 })();

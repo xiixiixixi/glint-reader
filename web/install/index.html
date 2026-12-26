@@ -8,16 +8,17 @@
   <meta name="description" content="用一根数据线，在浏览器里为小纸 Pico 安装 Glint 微光阅读固件。">
   <title>给小纸安装微光 · Glint</title>
   <link rel="icon" href="./cat.webp?v={{VERSION}}" type="image/webp">
-  <link rel="stylesheet" href="./style.css?v={{VERSION}}-versions">
-  <link rel="stylesheet" href="./showcase.css?v={{VERSION}}">
-  <link rel="stylesheet" href="./dialogs.css?v={{VERSION}}">
+  <link rel="stylesheet" href="./style.css?v={{VERSION}}-twinkle">
+  <link rel="stylesheet" href="./showcase.css?v={{VERSION}}-support">
+  <link rel="stylesheet" href="./dialogs.css?v={{VERSION}}-requirements">
   <link rel="stylesheet" href="./controls.css?v={{VERSION}}">
   <link rel="stylesheet" href="./wallpaper.css?v={{VERSION}}">
-  <script defer src="./usb.js?v={{VERSION}}"></script>
+  <script defer src="./usb.js?v={{VERSION}}-fonts"></script>
   <script defer src="./controls.js?v={{VERSION}}"></script>
   <script defer src="./games.js?v={{VERSION}}"></script>
   <script defer src="./wallpaper.js?v={{VERSION}}"></script>
-  <script type="module" src="./install.js?v={{VERSION}}-versions"></script>
+  <script defer src="./fonts.js?v={{VERSION}}"></script>
+  <script type="module" src="./install.js?v={{VERSION}}-requirements"></script>
 </head>
 <body>
   <div class="page">
@@ -26,7 +27,18 @@
       <nav aria-label="安装站">
         <a href="#features">固件功能</a>
         <a href="#notes">安装说明</a>
-        <a class="project" href="https://github.com/xiixiixixi/glint-reader">项目主页 <span aria-hidden="true">↗</span></a>
+        <a class="project" href="https://github.com/xiixiixixi/glint-reader" target="_blank" rel="noopener noreferrer"
+           title="打开微光仓库，点右上角的 Star（加星）">
+          <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">
+            <path class="star" d="M12 2.5 15 8.7 22 9.7 17 14.6 18.2 21.5 12 18.2 5.8 21.5 7 14.6 2 9.7 9 8.7Z"
+                  fill="#ffce58" stroke="#825921" stroke-width="1.6" stroke-linejoin="round"/>
+            <g fill="#e79a08" opacity="0" class="spark">
+              <path d="M22 -4 Q22.6 1.4 28 2 Q22.6 2.6 22 8 Q21.4 2.6 16 2 Q21.4 1.4 22 -4Z"/>
+              <path d="M0 13 Q.5 16.5 4 17 Q.5 17.5 0 21 Q-.5 17.5 -4 17 Q-.5 16.5 0 13Z"/>
+            </g>
+          </svg>
+          去 GitHub 点星
+        </a>
       </nav>
     </header>
     <main>
@@ -41,11 +53,22 @@
           <div class="controls">
             <div class="actions">
               <button type="button" id="install" data-version="{{VERSION}}" disabled>安装固件 <span aria-hidden="true">→</span></button>
-              <button type="button" id="import" disabled>安装游戏</button>
-              <button type="button" id="showWall" disabled>导入壁纸</button>
+              <div class="import-action">
+                <button type="button" id="import" aria-describedby="gameMinimum" disabled>安装游戏</button>
+                <small id="gameMinimum">最低固件 0.4.0</small>
+              </div>
+              <div class="import-action">
+                <button type="button" id="showWall" aria-describedby="wallMinimum" disabled>导入壁纸</button>
+                <small id="wallMinimum">最低固件 0.4.0</small>
+              </div>
+              <div class="import-action">
+                <button type="button" id="showFont" aria-describedby="fontMinimum" disabled>导入字体</button>
+                <small id="fontMinimum">最低固件 0.4.1</small>
+              </div>
             </div>
             <p id="status" role="status" aria-live="polite">正在准备安装工具…</p>
             <progress id="progress" max="100" hidden aria-label="安装进度"></progress>
+            <p id="thanks" hidden>喜欢微光？<a href="https://github.com/xiixiixixi/glint-reader" target="_blank" rel="noopener noreferrer">去 GitHub 给小猫一颗星 <span aria-hidden="true">↗</span></a></p>
           </div>
           <noscript>请在浏览器中启用 JavaScript（网页脚本）后刷新，再连接小纸。</noscript>
         </div>
@@ -60,7 +83,7 @@
           <div class="story">
             <h2>接着上次那一页读</h2>
             <p>把微信读书里的书下载到小纸，没网时也能翻页。重新联网后，可以同步阅读时长，选择从手机或小纸上次读到的位置继续。</p>
-            <p>把自己的电子书放进存储卡的 books（图书）文件夹。每本书可以单独调字号，字重也有三档可选。</p>
+            <p>把自己的电子书放进存储卡的 books（图书）文件夹。每本书可以单独调字号，字重也有三档可选。从微光 0.4.1 起，可用数据线导入字体，在小纸的「设置 → 字体」里切换。</p>
           </div>
         </article>
         <article class="spread">
@@ -168,6 +191,30 @@
         <p class="km-help" aria-live="polite"></p>
       </section>
     </div>
+  </dialog>
+  <dialog id="fonts" aria-labelledby="fontTitle">
+    <div class="dialog-head">
+      <h2 id="fontTitle">导入字体</h2>
+      <button class="plain" id="fontClose" type="button">关闭</button>
+    </div>
+    <p class="hint">微光 0.4.0 及更早版本仅可在网页预览。写入小纸需要存储卡和微光 0.4.1 或更高版本。</p>
+    <p class="hint">支持 <strong>.ttf</strong> 文件，单个不超过 32 兆。字体只在本机预览。</p>
+    <input type="file" id="fontFile" hidden multiple accept=".ttf">
+    <button id="fontPick" type="button">选择字体（可多选）</button>
+    <div id="fontPreview" hidden>
+      <p id="fontSample">灯下读书　ABC 123</p>
+      <p id="fontCaption" class="hint"></p>
+    </div>
+    <div id="fontBatch" role="group" aria-label="点选字体预览" hidden></div>
+    <details id="fontSaved" hidden>
+      <summary id="fontSummary"></summary>
+      <p id="fontNames" class="hint"></p>
+    </details>
+    <p class="hint" id="fontStatus" role="status" aria-live="polite"></p>
+    <progress hidden id="fontProgress" max="100" aria-label="字体写入进度"></progress>
+    <button type="button" id="fontPair">配对小纸</button>
+    <button type="button" id="fontSend" hidden>写入小纸</button>
+    <p class="hint">在小纸「设置 → 字体 → 切换字体」中选用或删除。预置字体不能删除。</p>
   </dialog>
   <dialog id="wall" aria-labelledby="wallTitle">
     <div class="dialog-head">

@@ -16,8 +16,30 @@ a { color: inherit; text-underline-offset: .25em; }
 .brand { display: inline-flex; align-items: center; gap: 11px; text-decoration: none; }
 .brand b { font: bold italic 35px/1 Georgia, serif; letter-spacing: -.085em; }
 .brand span { font-size: 13px; font-weight: 650; letter-spacing: .12em; }
-.project { font-size: 14px; }
-.project span { font-size: 17px; }
+.project {
+  display: inline-flex; align-items: center; gap: 7px; white-space: nowrap;
+  border: 1px solid #d6d5e1; border-radius: 20px; padding: 8px 14px;
+  background: #fff; font-size: 14px; font-weight: 600; text-decoration: none;
+}
+.project:hover, .project:focus-visible { background: #fff8e7; border-color: #dfc48b; }
+.project svg { overflow: visible; flex: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .project .star { animation: star-glow 4.2s ease-in-out infinite; transform-origin: center; }
+  .project .spark { animation: star-spark 4.2s ease-in-out infinite; }
+  .project:is(:hover, :focus-visible) svg { animation: star-flare .65s ease-out; }
+}
+@keyframes star-glow {
+  0%, 26%, 100% { transform: none; filter: none; fill: #ffce58; stroke: #825921; }
+  11% { transform: scale(1.14) rotate(8deg); fill: #ffeb80; stroke: #bf7610;
+    filter: drop-shadow(0 0 4px #ffb719); }
+}
+@keyframes star-spark {
+  0%, 6%, 25%, 100% { opacity: 0; }
+  13% { opacity: 1; }
+}
+@keyframes star-flare {
+  40% { transform: scale(1.14) rotate(-8deg); filter: drop-shadow(0 0 3px #ffb719) brightness(1.16); }
+}
 .hero {
   position: relative; isolation: isolate; display: grid; grid-template-columns: 1.2fr .8fr;
   align-items: center; padding: clamp(26px, 5.5vw, 64px);
@@ -45,8 +67,10 @@ button span { padding-left: 12px; }
 button:hover:enabled { background: #46436f; }
 button:disabled { opacity: .66; cursor: default; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 5px; }
-#status { margin: 12px 0 0; color: var(--muted); font-size: 14px; line-height: 1.65; }
+#status { margin: 12px 0 0; color: var(--muted); font-size: 14px; line-height: 1.65; text-wrap: pretty; }
 #status[data-error] { color: #8c2834; }
+#thanks { margin: 12px 0 0; font-size: 14px; }
+#thanks a { color: var(--accent); font-weight: 600; }
 progress { width: 100%; height: .6em; margin-top: 9px; accent-color: var(--accent); }
 .notes { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(28px, 6vw, 80px); padding: 32px 8px 28px; }
 h2 { margin: 0 0 8px; font-size: 19px; }

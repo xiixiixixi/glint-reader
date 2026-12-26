@@ -1,6 +1,6 @@
 header nav{display:flex;align-items:center;gap:26px;font-size:14px}
 header nav a:not(.project){text-decoration:none}
-header nav a:hover{text-decoration:underline}
+header nav a:not(.project):hover{text-decoration:underline}
 #features{padding:16px 8px 0}
 .spread{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center;gap:clamp(32px,6.5vw,78px);padding:58px 0;border-bottom:1px solid #dedee8}
 .story h2{font-size:clamp(25px,3vw,34px);letter-spacing:-.04em;margin:0 0 18px;line-height:1.35}
@@ -26,7 +26,7 @@ header nav a:hover{text-decoration:underline}
 @media(max-width:700px){
   header nav{gap:14px;font-size:13px}
   header nav a[href="#notes"]{display:none}
-  header .project{font-size:13px}
+  header .project{font-size:13px;padding:7px 10px;gap:5px}
   #features{padding:0 6px}
   .spread{grid-template-columns:1fr;gap:16px;padding:31px 0}
   .story h2{margin-bottom:10px}
@@ -38,3 +38,8 @@ header nav a:hover{text-decoration:underline}
   #notes{padding-block:25px}
 }
 @media(max-width:368px){header nav{gap:9px}header .brand{gap:6px}header .brand b{font-size:30px}}
+@media(max-width:350px){
+  header .brand b{font-size:26px}
+  header .brand span{font-size:12px}
+  header .project{padding-inline:6px;gap:4px;font-size:12px}
+}
