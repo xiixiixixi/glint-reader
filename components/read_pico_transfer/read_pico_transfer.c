@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include "transfer_font.h"
+#include "include/font_inventory.h"
 #include "include/wallpaper_inventory.h"
 
 /* ---- 请求与存储 / Requests and storage ---- */
@@ -74,6 +75,45 @@ static bool decode_name_type(const char *encoded, char *out, size_t cap, bool fo
 static bool decode_name_limit(const char *encoded, char *out, size_t cap) { return decode_name_type(encoded, out, cap, false); }
 static bool decode_name(const char *encoded, char out[121]) { return decode_name_limit(encoded, out, 121); }
 static bool decode_font_name(const char *encoded, char out[121]) { return decode_name_type(encoded, out, 121, true); }
+
+// 旧传书网页也要遵循设备的字体数量上限，不得覆盖官方完整字库。
+// Apply the picker's limit to wireless uploads as well. Never replace the official font.
+static int font_destination(const char *root, const char *legacy, const char *name, bool overwrite) {
+    if (!strcmp(name, FONT_SYSTEM_FILE)) return overwrite ? 403 : 0;
+    if (!font_user_filename(name)) return 400;
+    const char *dirs[] = {root, legacy};
+    int count = 0;
+    for (int i = 0; i < 2; i++) {
+        DIR *dir = opendir(dirs[i]);
+        if (!dir) {
+            if (i && errno == ENOENT) continue;
+            return 507;
+        }
+        int error = 0;
+        struct dirent *entry;
+        while (errno = 0, (entry = readdir(dir)) != NULL) {
+            const char *file = entry->d_name;
+            if (!font_user_filename(file)) continue;
+            char path[288];
+            struct stat st;
+            if (snprintf(path, sizeof(path), "%s/%s", dirs[i], file) >= (int)sizeof(path) ||
+                stat(path, &st)) { error = 507; break; }
+            if (!S_ISREG(st.st_mode)) continue;
+            if (!strcasecmp(file, name)) { error = i ? 403 : 0; break; }
+            if (i) {
+                if (snprintf(path, sizeof(path), "%s/%s", root, file) >= (int)sizeof(path)) { error = 507; break; }
+                if (!stat(path, &st)) continue;
+                if (errno != ENOENT) { error = 507; break; }
+            }
+            ++count;
+        }
+        bool matched = entry != NULL;
+        if (!matched && errno) error = 507;
+        if (closedir(dir)) return 507;
+        if (matched || error) return error;
+    }
+    return count >= FONT_USER_LIMIT ? 413 : 0;
+}
 
 static bool raw_book_name(const char *entry, char *name, size_t cap) {
     size_t len = strlen(entry);
@@ -901,6 +941,12 @@ static esp_err_t upload_handler(httpd_req_t *req) {
     int resolved = resolve_mutation_path(font ? s_font_root : s_root, name, path, sizeof(path));
     if (resolved) return respond_error(req, resolved);
     bool overwrite = httpd_query_key_value(query, "overwrite", replace, sizeof(replace)) == ESP_OK && !strcmp(replace, "1");
+    if (font) {
+        int error = font_destination(s_font_root, FONT_CATALOG_LEGACY, name, overwrite);
+        if (error == 413) return wifi_response(req, "413 Content Too Large", "{\"error\":\"自定义字体已满，请先在小纸上删除不用的字体\"}");
+        if (error == 403) return wifi_response(req, "403 Forbidden", "{\"error\":\"无法替换这份字库，请换个文件名\"}");
+        if (error) return respond_error(req, error);
+    }
     return upload_file(req, name, path, overwrite, font ? TRANSFER_FONT_MAX : s_cfg.file_limit,
         font ? NULL : s_cfg.file_changed_cb);
 }

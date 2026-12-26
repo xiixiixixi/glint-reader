@@ -11,8 +11,9 @@
  */
 
 #include "ttf_font.h"
+#include "font_inventory.h"
+#include "transfer_font.h"
 
-#include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
@@ -80,11 +81,6 @@ static void ttf_free(void* ptr, void* userdata) {
 #define TTF_MAP_MAX (5u * 1024u * 1024u)
 
 static const char* TAG = "ttf_font";
-
-static const char* const k_font_dirs[] = {
-    "/sdcard/assets/fonts",
-    "/sdcard/fonts",
-};
 
 typedef struct glyph_entry {
     uint32_t codepoint;
@@ -158,6 +154,8 @@ static uint8_t* font_data;
 static uint32_t work_loca_off;
 static uint32_t work_glyf_off;
 static stbtt_fontinfo font_info;
+// 只读内置字形，保证外部字体缺字时仍可读懂设置并切回。/ Keep menus usable with partial fonts.
+static stbtt_fontinfo ui_fallback;
 static bool font_ready;
 static bool sd_suspended; // 字体传输期间仅允许内置字体。/ Only built-in fonts while transferring font files.
 static ttf_size_metrics_t size_metrics[2];
@@ -516,12 +514,6 @@ static bool is_junk_name(const char* name) {
     return name[0] == '.' || strncmp(name, "._", 2) == 0;
 }
 
-static bool is_ttf_name(const char* name) {
-    if (is_junk_name(name)) return false;
-    size_t len = strlen(name);
-    return len >= 4 && strcasecmp(name + len - 4, ".ttf") == 0;
-}
-
 static void font_stem(const char* path, char* out, size_t n) {
     const char* slash = strrchr(path, '/');
     const char* name = slash != NULL ? slash + 1 : path;
@@ -530,61 +522,6 @@ static void font_stem(const char* path, char* out, size_t n) {
     if (len >= 4 && strcasecmp(out + len - 4, ".ttf") == 0) {
         out[len - 4] = '\0';
     }
-}
-
-static int font_item_cmp(const void* a, const void* b) {
-    return strcasecmp(
-        ((const ttf_font_item_t*)a)->name, ((const ttf_font_item_t*)b)->name
-    );
-}
-
-static bool catalog_has_name(
-    const ttf_font_item_t* items, int n, const char* name
-) {
-    for (int i = 0; i < n; i++) {
-        if (strcasecmp(items[i].name, name) == 0) return true;
-    }
-    return false;
-}
-
-static ttf_font_item_t s_catalog[TTF_FONT_MAX];
-static int s_catalog_n;
-
-int ttf_font_scan(void) {
-    s_catalog_n = 0;
-    for (size_t d = 0; d < sizeof(k_font_dirs) / sizeof(k_font_dirs[0]); d++) {
-        DIR* dir = opendir(k_font_dirs[d]);
-        if (dir == NULL) continue;
-        struct dirent* ent;
-        while ((ent = readdir(dir)) != NULL && s_catalog_n < TTF_FONT_MAX) {
-            if (!is_ttf_name(ent->d_name)) continue;
-            char name[TTF_FONT_NAME_MAX];
-            font_stem(ent->d_name, name, sizeof(name));
-            if (name[0] == '\0' || catalog_has_name(s_catalog, s_catalog_n, name)) {
-                continue;
-            }
-            snprintf(
-                s_catalog[s_catalog_n].path, sizeof(s_catalog[s_catalog_n].path),
-                "%s/%s", k_font_dirs[d], ent->d_name
-            );
-            strlcpy(s_catalog[s_catalog_n].name, name, sizeof(s_catalog[0].name));
-            s_catalog_n++;
-        }
-        closedir(dir);
-    }
-    if (s_catalog_n > 1) {
-        qsort(s_catalog, (size_t)s_catalog_n, sizeof(s_catalog[0]), font_item_cmp);
-    }
-    return s_catalog_n;
-}
-
-int ttf_font_count(void) {
-    return s_catalog_n;
-}
-
-const ttf_font_item_t* ttf_font_item(int index) {
-    if (index < 0 || index >= s_catalog_n) return NULL;
-    return &s_catalog[index];
 }
 
 static int try_open_path(const char* path) {
@@ -622,6 +559,25 @@ const char* ttf_font_display_name(void) {
     if (font_path[0] == '\0') return "";
     font_stem(font_path, name, sizeof(name));
     return name;
+}
+
+esp_err_t ttf_font_remove(const char* path) {
+    if (!path || !font_user_filename(font_basename(path)) || strlen(path) >= TTF_FONT_PATH_MAX)
+        return ESP_ERR_INVALID_ARG;
+    if (sd_suspended || (font_ready && !strcasecmp(path, font_path)) ||
+        !strcasecmp(path, app_settings_font_path())) return ESP_ERR_INVALID_STATE;
+    // 来自列表的指针会随扫描失效。只允许匹配真实长文件名，禁止构造路径和短别名。
+    // Copy before rescanning. Reject constructed paths and short aliases by exact directory match.
+    char target[TTF_FONT_PATH_MAX];
+    strlcpy(target, path, sizeof(target));
+    int count = ttf_font_scan();
+    for (int i = 0; i < count; ++i) {
+        if (strcmp(target, ttf_font_item(i)->path)) continue;
+        if (unlink(target) != 0) return ESP_FAIL;
+        ttf_font_scan();
+        return ESP_OK;
+    }
+    return ESP_ERR_NOT_FOUND;
 }
 
 static bool find_sfnt_table(
@@ -1328,11 +1284,13 @@ static bool load_variation(const uint8_t* header, size_t header_len) {
     uint16_t axis_off = be16(fvar + 4);
     uint16_t axis_n = be16(fvar + 8);
     uint16_t axis_sz = be16(fvar + 10);
-    if (axis_n < 1 || axis_sz < 20) return false;
+    // 仅支持单一字重轴，其他字体沿用默认字形。/ Only single-axis weight deltas are supported.
+    if (axis_n != 1 || axis_sz < 20 || axis_off + 20u > fvar_len) return false;
     uint8_t axis[20];
     if (!file_read_at(fvar_off + axis_off, axis, 20)) return false;
     if (memcmp(axis, "wght", 4) != 0) {
         ESP_LOGW(TAG, "first axis is not wght");
+        return false;
     }
     wght_min = (int)lroundf((float)((int32_t)be32(axis + 4)) / 65536.0f);
     wght_def = (int)lroundf((float)((int32_t)be32(axis + 8)) / 65536.0f);
@@ -1347,7 +1305,7 @@ static bool load_variation(const uint8_t* header, size_t header_len) {
     uint16_t flags = be16(gh + 14);
     gvar_data_array_off = be32(gh + 16);
     const bool gvar_long = (flags & 1u) != 0;
-    if (gc != (uint16_t)num_glyphs || gvar_axis_count < 1) {
+    if (gc != (uint16_t)num_glyphs || gvar_axis_count != 1) {
         ESP_LOGW(TAG, "gvar header mismatch gc=%u flags=%u", gc, flags);
         return false;
     }
@@ -1397,7 +1355,7 @@ static bool pack_glyph_tree(int root_gid) {
     if (root_gid == packed_root && current_weight == packed_weight) {
         return true;
     }
-    if (root_gid < 0 || root_gid >= num_glyphs) return true;
+    if (root_gid < 0 || root_gid >= num_glyphs) return false;
 
     int tree[TTF_TREE_MAX];
     int tree_n = 0;
@@ -1653,18 +1611,35 @@ static glyph_entry_t* cache_lookup(uint32_t codepoint, int size) {
     return NULL;
 }
 
-static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
-    int gid = stbtt_FindGlyphIndex(&font_info, (int)codepoint);
-    if (!pack_glyph_tree(gid)) return NULL;
+// 排版和光栅化必须使用同一套缺字规则。/ Resolve fallback identically for layout and drawing.
+static const stbtt_fontinfo* glyph_face(uint32_t codepoint, int* gid) {
+    *gid = stbtt_FindGlyphIndex(&font_info, (int)codepoint);
+    if (*gid > 0 && *gid < font_info.numGlyphs) return &font_info;
+    if (ui_fallback.data) {
+        int substitute = stbtt_FindGlyphIndex(&ui_fallback, (int)codepoint);
+        if (substitute > 0) {
+            *gid = substitute;
+            return &ui_fallback;
+        }
+    }
+    *gid = 0;
+    return &font_info;
+}
 
-    float scale = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);
+static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
+    int gid;
+    const stbtt_fontinfo* face = glyph_face(codepoint, &gid);
+    if (face == &font_info && !pack_glyph_tree(gid)) return NULL;
+
+    float scale = stbtt_ScaleForPixelHeight(face, (float)pixel_height);
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    stbtt_GetGlyphBitmapBox(&font_info, gid, scale, scale, &x0, &y0, &x1, &y1);
+    stbtt_GetGlyphBitmapBox(face, gid, scale, scale, &x0, &y0, &x1, &y1);
 
     int width = x1 - x0;
     int height = y1 - y0;
-    if (width < 0) width = 0;
-    if (height < 0) height = 0;
+    // 异常度量不能耗尽缓存或在 32 位设备上溢出。/ Bound each bitmap before multiplying on 32-bit targets.
+    if (width < 0 || height < 0 || width > 1024 || height > 1024 ||
+        x0 < INT16_MIN || x0 > INT16_MAX || -y0 < INT16_MIN || -y0 > INT16_MAX) return NULL;
 
     size_t bitmap_bytes = (size_t)width * (size_t)height;
     cache_reserve(bitmap_bytes + sizeof(glyph_entry_t));
@@ -1683,13 +1658,13 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
             return NULL;
         }
         stbtt_MakeGlyphBitmap(
-            &font_info, entry->bitmap, width, height, width, scale, scale, gid
+            face, entry->bitmap, width, height, width, scale, scale, gid
         );
     }
 
     int advance = 0;
     int lsb = 0;
-    stbtt_GetGlyphHMetrics(&font_info, gid, &advance, &lsb);
+    stbtt_GetGlyphHMetrics(face, gid, &advance, &lsb);
 
     entry->codepoint = codepoint;
     entry->size = (uint8_t)pixel_height;
@@ -1768,9 +1743,11 @@ static int measure_width(int pixel_height, const char* text) {
     while (*cursor != '\0') {
         uint32_t cp = decode_utf8(&cursor);
         int advance = 0, lsb = 0;
-        int gid = stbtt_FindGlyphIndex(&font_info, (int)cp);
-        stbtt_GetGlyphHMetrics(&font_info, gid, &advance, &lsb);
-        width += (int)lroundf(advance * scale);
+        int gid;
+        const stbtt_fontinfo* face = glyph_face(cp, &gid);
+        stbtt_GetGlyphHMetrics(face, gid, &advance, &lsb);
+        float ratio = face == &font_info ? scale : stbtt_ScaleForPixelHeight(face, (float)pixel_height);
+        width += (int)lroundf(advance * ratio);
     }
     return width;
 }
@@ -1850,6 +1827,7 @@ void ttf_font_unload(void) {
     loca_long = false;
     raw_ascent_units = 0;
     memset(&font_info, 0, sizeof(font_info));
+    memset(&ui_fallback, 0, sizeof(ui_fallback));
     memset(size_metrics, 0, sizeof(size_metrics));
 }
 
@@ -1859,8 +1837,9 @@ static esp_err_t load_opened_font(void) {
     io_reset();
     io_unmap();
 
-    uint8_t header[12 + 32 * 16];
-    if (!file_read_at(0, header, sizeof(header))) {
+    uint8_t header[12 + 128 * 16];
+    if (!file_read_at(0, header, 12) || be16(header + 4) > 128 ||
+        !file_read_at(12, header + 12, be16(header + 4) * 16u)) {
         abandon_font_source();
         return ESP_FAIL;
     }
@@ -1904,6 +1883,7 @@ static esp_err_t load_opened_font(void) {
         size_metrics[i].ascent = (int)lroundf(raw_ascent * size_metrics[i].scale);
     }
 
+    if (!font_mem) (void)stbtt_InitFont(&ui_fallback, builtin_ttf_start, 0);
     font_ready = true;
     ESP_LOGI(
         TAG, "%s %s, %d glyphs, glyf %u KB%s, gvar %u KB%s, working %u KB",
@@ -1940,6 +1920,13 @@ esp_err_t ttf_font_open(const char* path) {
     }
     if (sd_suspended) return ESP_ERR_INVALID_STATE;
 
+    // 旧卡上的文件也先做结构检查，失败时原字体仍可正常显示。
+    // Validate legacy card files before releasing the active font as well.
+    if (strlen(path) >= sizeof(font_path) || is_junk_name(font_basename(path)) || !valid_ttf(path)) {
+        if (!font_ready) (void)ttf_font_open_builtin();
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
     char prev[TTF_FONT_PATH_MAX];
     strlcpy(prev, font_path, sizeof(prev));
     bool had = font_ready;
@@ -1953,7 +1940,7 @@ esp_err_t ttf_font_open(const char* path) {
         ESP_LOGW(TAG, "TTF missing: %s", path);
         if (prev_file) {
             font_fd = try_open_path(prev);
-            if (font_fd >= 0) return load_opened_font();
+            if (font_fd >= 0 && load_opened_font() == ESP_OK) return ESP_ERR_NOT_FOUND;
         }
         return ttf_font_open_builtin() == ESP_OK ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }

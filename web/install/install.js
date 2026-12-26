@@ -163,13 +163,15 @@ async function install() {
   }
 }
 
-picker.selectedIndex = 0;
-picker.disabled = false;
-picker.addEventListener("change", selectFirmware);
-selectFirmware();
-if (canInstall) {
-  button.disabled = false;
-  button.addEventListener("click", install);
-} else {
-  button.hidden = true;
+// 源码目录没有安装包，保留前往正式站的链接。/ Keep the public fallback for an unbuilt tree.
+if (picker.options?.length !== 0) {
+  picker.selectedIndex = 0;
+  picker.disabled = false;
+  picker.addEventListener("change", selectFirmware);
+  selectFirmware();
+  if (canInstall) {
+    button.disabled = false;
+    button.addEventListener("click", install);
+  }
 }
+if (picker.disabled || !canInstall) button.hidden = true;

@@ -1,14 +1,16 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * 复用系统控制台的数据线，逐块收取游戏和壁纸。存储卡读回校验成功后才能回复 OK。
- * Receive games and wallpapers over the console cable, acknowledging success only after card verification.
+ * 复用系统控制台的数据线，逐块收取游戏、壁纸和字体。存储卡读回校验成功后才能回复 OK。
+ * Receive games, wallpapers and fonts over the console cable. Acknowledge only verified files.
  *
- * 冻结：只收游戏和壁纸命令，禁止任意路径、系统写入及存档删除。
- * Frozen: no arbitrary paths, firmware writes or save deletion.
+ * 冻结：为网页导入增加只新增字体的命令，仍禁止任意路径、系统写入及存档删除。
+ * Frozen: allow append-only font imports from the web installer. No arbitrary paths, firmware writes or save deletion.
  */
 #include "usb_games.h"
+#include "usb_font.h"
 #include "usb_wall.h"
+#include "font_catalog.h"
 #include "wallpaper_slot.h"
 #include "gb_store.h"
 #include "read_pico_sd.h"
@@ -30,6 +32,7 @@ enum {
     BLOCK_BYTES = 8192,
     BLOCK_MS = 6000,
     TRANSFER_MS = 120000,
+    FONT_TRANSFER_MS = 15 * 60 * 1000,
     MAX_COMMAND = 256,
     TOKEN_LEN = 16,
 };
@@ -118,7 +121,22 @@ static int inventory(const char *token, const read_pico_sd_info_t *card) {
     }
     cJSON *games = cJSON_AddArrayToObject(root, "games");
     cJSON *arcade = cJSON_AddArrayToObject(root, "arcade");
-    if (!games || !arcade) goto done;
+    cJSON *fonts = cJSON_AddArrayToObject(root, "fonts");
+    if (!games || !arcade || !fonts || !cJSON_AddNumberToObject(features, "fonts", 1) ||
+        !cJSON_AddNumberToObject(features, "fontLimit", TTF_FONT_MAX)) goto done;
+    int font_count = ttf_font_scan();
+    // 单独标记不可读的字体清单，游戏和壁纸仍可用。/ Keep the other imports independent.
+    if (font_count < 0) {
+        if (!cJSON_AddTrueToObject(root, "fontListError")) goto done;
+        font_count = 0;
+    }
+    for (int i = 0; i < font_count; ++i) {
+        const ttf_font_item_t *item = ttf_font_item(i);
+        const char *base = item ? strrchr(item->path, '/') : NULL;
+        if (!base || !base[1]) goto done;
+        cJSON *entry = cJSON_CreateString(base + 1);
+        if (!entry || !cJSON_AddItemToArray(fonts, entry)) { cJSON_Delete(entry); goto done; }
+    }
     int count = gb_store_list(items, GB_STORE_MAX);
     if (count < 0) { rc = count; goto done; }
     for (int i = 0; i < count; ++i) {
@@ -142,9 +160,10 @@ static int inventory(const char *token, const read_pico_sd_info_t *card) {
         after.mount_generation != card->mount_generation) { rc = GB_STORE_CARD; goto done; }
     // 每张卡最多 64 字节标识、60 字节名称和固定字段，名称已排除引号和反斜杠。
     // Names exclude quotes and backslashes. Keep the full reply below the browser's 32 KiB limit.
-    enum { LIST_BASE = 4096, LIST_ITEM = 192 };
-    _Static_assert(LIST_BASE + LIST_ITEM * GB_STORE_MAX + 32 < 32768, "USB inventory too large");
-    int capacity = LIST_BASE + LIST_ITEM * count;
+    enum { LIST_BASE = 4096, LIST_ITEM = 192, LIST_FONT = 2 * TTF_FONT_PATH_MAX + 4 };
+    _Static_assert(LIST_BASE + LIST_ITEM * GB_STORE_MAX + LIST_FONT * TTF_FONT_MAX + 32 < 32768,
+                   "USB inventory too large");
+    int capacity = LIST_BASE + LIST_ITEM * count + LIST_FONT * font_count;
     free(items);
     items = NULL;
     text = malloc(capacity);
@@ -191,7 +210,7 @@ static int digit(char c) {
 }
 
 static bool number(const char *p, size_t *value) {
-    if (!*p || strlen(p) > 7 || (p[0] == '0' && p[1])) return false;
+    if (!*p || strlen(p) > 8 || (p[0] == '0' && p[1])) return false;
     *value = 0;
     while (*p) {
         if (*p < '0' || *p > '9') return false;
@@ -200,7 +219,9 @@ static bool number(const char *p, size_t *value) {
     return true;
 }
 
-static int put(const char *token, char *args) {
+// 游戏和字体共用摘要、长度和文件名格式。字体成功后还返回读回摘要。
+// Both commands carry a digest, size and UTF-8 stem. Only FONT returns a read-back digest.
+static int put(const char *token, char *args, char *font_ack) {
     char *size = strchr(args, ' ');
     if (!size || size - args != 64) return GB_STORE_INVALID;
     *size++ = 0;
@@ -218,11 +239,18 @@ static int put(const char *token, char *args) {
     }
     uint64_t capacity, free_bytes;
     if (esp_vfs_fat_info("/sdcard", &capacity, &free_bytes) != ESP_OK) return GB_STORE_IO;
-    if (item.size > free_bytes) return GB_STORE_FULL;
+    if (!font_ack && item.size > free_bytes) return GB_STORE_FULL;
     char *buffer = malloc(BLOCK_BYTES);
     if (!buffer) return GB_STORE_IO;
-    transfer_t transfer = {.token = token, .deadline = now_ms() + TRANSFER_MS};
-    int result = gb_store_install(&item, free_bytes, buffer, BLOCK_BYTES, receive, &transfer, NULL);
+    transfer_t transfer = {.token = token, .deadline = now_ms() + (font_ack ? FONT_TRANSFER_MS : TRANSFER_MS)};
+    int result;
+    if (font_ack) {
+        memcpy(font_ack, "OK ", 3);
+        result = usb_font_install(&s_bound_card, &item, free_bytes, font_ack + 3, buffer, BLOCK_BYTES,
+                                  receive, &transfer);
+    } else {
+        result = gb_store_install(&item, free_bytes, buffer, BLOCK_BYTES, receive, &transfer, NULL);
+    }
     free(buffer);
     // 中断后只接受重新握手，禁止将余下的二进制内容视作命令。
     // After an interrupted block require a fresh handshake before accepting new commands.
@@ -293,10 +321,10 @@ static bool dispatch(bool busy) {
             s_bound_card = card;
             return true;
         }
-    } else if (!strncmp(cmd, "PUT ", 4)) result = put(token, cmd + 4);
-    else if (!strncmp(cmd, "WALL ", 5)) {
+    } else if (!strncmp(cmd, "PUT ", 4)) result = put(token, cmd + 4, NULL);
+    else if (!strncmp(cmd, "WALL ", 5) || !strncmp(cmd, "FONT ", 5)) {
         char response[68];
-        result = wall(token, cmd + 5, response);
+        result = cmd[0] == 'F' ? put(token, cmd + 5, response) : wall(token, cmd + 5, response);
         if (!result) { reply(token, response); return true; }
     } else if (!strncmp(cmd, "REMOVE ", 7)) result = gb_store_remove(cmd + 7);
     else result = GB_STORE_INVALID;

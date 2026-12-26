@@ -1,5 +1,3 @@
-/* 中文：调度测试替身。/ English: Scheduler test shim. */
+/* 使用实际的字体接口和文件名长度。/ Match the real font API and name buffers. */
 #pragma once
-#include "common.h"
-int ttf_get_weight(void);
-void ttf_set_weight(int weight);
+#include "../../main/font/ttf_font.h"

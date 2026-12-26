@@ -15,18 +15,10 @@
 
 #include "epdiy.h"
 #include "esp_err.h"
+#include "font_catalog.h"
 
 #define TTF_SIZE_SMALL 0
 #define TTF_SIZE_LARGE 1
-
-#define TTF_FONT_MAX 24
-#define TTF_FONT_NAME_MAX 64
-#define TTF_FONT_PATH_MAX 160
-
-typedef struct {
-    char name[TTF_FONT_NAME_MAX];
-    char path[TTF_FONT_PATH_MAX];
-} ttf_font_item_t;
 
 typedef struct {
     uint32_t glyphs;
@@ -53,9 +45,8 @@ esp_err_t ttf_font_suspend_sd(bool suspend);
 bool ttf_font_is_builtin(void);
 bool ttf_font_path_is_builtin(const char* path);
 void ttf_font_unload(void);
-int ttf_font_scan(void);
-int ttf_font_count(void);
-const ttf_font_item_t* ttf_font_item(int index);
+/// 只删除自选列表中的非当前字体。/ Remove only an inactive user font in the catalog.
+esp_err_t ttf_font_remove(const char* path);
 const char* ttf_font_path(void);
 const char* ttf_font_display_name(void);
 bool ttf_font_ready(void);

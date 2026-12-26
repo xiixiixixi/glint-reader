@@ -28,9 +28,9 @@ unit = r'''
 #include <math.h>
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
-static stbtt_fontinfo font_info;
+static stbtt_fontinfo font_info, ui_fallback;
 '''
-unit += function('decode_utf8') + '\n' + function('measure_width')
+unit += '\n'.join(function(name) for name in ('decode_utf8', 'glyph_face', 'measure_width'))
 unit += r'''
 int main(int argc,char** argv) {
     for(int a=1;a<argc;++a) {

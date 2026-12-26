@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// 小纸的有线游戏和壁纸通道，所有操作由主循环串行执行。
-// The main loop serializes wired game transfers with storage and sleep.
+// 小纸的有线游戏、壁纸和字体通道，所有操作由主循环串行执行。
+// The main loop serializes wired game, wallpaper and font imports with storage and sleep.
 #pragma once
 #include <stdbool.h>
 

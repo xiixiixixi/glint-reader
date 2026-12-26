@@ -54,7 +54,7 @@ body{font:17px/1.6 system-ui,sans-serif;max-width:680px;margin:40px auto;padding
 <p id="fontInfo" class="hint">正在查询字体上传条件…</p>
 <input id="fontFiles" aria-label="选择 TTF 字体" type="file" accept=".ttf" multiple disabled>
 <br><button id="sendFonts" disabled>上传字体</button>
-<p class="hint">请选择有权使用的完整中文 TrueType TTF 字体。上传成功后停止传书，在设备“字体”页选用。字体替换需确认，传书期间设备使用内置字体。</p></section>
+<p class="hint">请选择有权使用的完整中文 .ttf 字体，最多保留 24 款自定义字体。上传后停止传书，在「设置 → 字体 → 切换字体」中选用。传书期间使用内置字体。</p></section>
 <p class="hint">在设备上停止或离开传书页会中断当前上传；未完成或校验失败的文件不会替换原文件。</p>
 <p id="progressText" role="status"></p><progress id="progress" value="0" max="1"></progress>
 <ul id="results" aria-live="polite"></ul>
@@ -104,6 +104,7 @@ async function run(items){
     try{
       await info();if(cancelled)throw Error('已取消');
       if(font&&!policy.fonts_enabled)throw Error('字体需要 TF 卡，请挂载后重新进入传书');
+      if(font&&/^builtin\.ttf$/i.test(file.name))throw Error('内置字体受保护，请换个文件名');
       if(!(font?/\.ttf$/i:/\.(txt|epub)$/i).test(file.name))throw Error(font?'字体仅支持 TTF':'图书仅支持 TXT / EPUB');
       if(!file.size)throw Error('文件为空');
       const limit=font?policy.font_limit:policy.file_limit;
@@ -112,19 +113,20 @@ async function run(items){
       const existing=await request((font?'/fonts':'/books')+'?name='+encodeURIComponent(file.name));
       let overwrite=false;
       if(existing.status===200){
+        if(font&&/^ChillDuanSansVF\.ttf$/i.test(file.name))throw Error('完整字库已在存储卡上，不能替换');
         overwrite=confirm('同名'+(font?'字体':'图书')+'已存在：\n\n'+file.name+'\n\n确定：'+(font?'替换字体':'替换并清除旧阅读进度')+'\n取消：跳过此文件');
         if(!overwrite){row.textContent=file.name+'：已跳过';continue;}
       }else if(existing.status!==404)throw Error(existing.body.error||'无法检查文件');
       if(cancelled)throw Error('已取消');
       row.textContent=file.name+'：上传中（'+(i+1)+' / '+items.length+'）';
       let r=await upload(file,overwrite,kind);
-      if(r.status===409&&!cancelled){
+      if(r.status===409&&!cancelled&&!(font&&/^ChillDuanSansVF\.ttf$/i.test(file.name))){
         if(confirm('文件刚刚发生变化：'+file.name+'\n确定替换？取消则跳过。'))r=await upload(file,true,kind);
         else{row.textContent=file.name+'：已跳过';continue;}
       }
       if(r.body.progress_cleanup_failed){row.textContent=file.name+'：'+r.body.error+(r.body.warning?' · '+r.body.warning:'');cleanupButton(row,r.body.name||file.name);}
       else if(r.status!==200)throw Error(r.body.error||'上传失败');
-      else row.textContent=file.name+'：已保存'+(font?'；停止传书后在设备“字体”页选用':'')+(r.body.warning?' · '+r.body.warning:'');
+      else row.textContent=file.name+'：已保存'+(font?(file.name==='ChillDuanSansVF.ttf'?'，请停止传书并在小纸「字体」页完成官方字库校验':'，停止传书后在小纸「切换字体」中选用'):'')+(r.body.warning?' · '+r.body.warning:'');
     }catch(e){row.textContent=file.name+'：'+e.message;button(row,'重试此文件',retry);}
   }
   $('progressText').textContent=cancelled?'队列已取消，请检查已完成项目。':'上传队列已结束，请查看每个文件的结果。';

@@ -7,7 +7,7 @@
   const dialog=$('fonts'),usb=window.glintUsb;
   if(!usb?.font)return;
   const canPair=window.isSecureContext&&typeof navigator.serial?.requestPort==='function';
-  const upgrade='当前固件不支持有线导入字体。写入需要微光 0.4.1 或更高版本。';
+  const upgrade='当前固件不支持有线导入字体。请先升级到微光 0.4.1 或更高版本。';
   const guide=canPair?'插好存储卡，让小纸回到首页，用数据线连接电脑。':
     '可以先预览。导入时请在电脑上用谷歌浏览器或微软浏览器打开本页。';
   let reader=null,items=[],busy=false,selected=null,face=null;
@@ -182,4 +182,11 @@
     status(guide);sync();dialog.showModal();dialog.scrollTop=0;
   };
   $('showFont').disabled=false;
+  // 直达链接仅打开字体面板，配对和写入仍需本人点击。
+  // A deep link opens the picker only. Pairing and writing require separate clicks.
+  function openLinkedFonts(){
+    if(location.hash==='#fonts')$('showFont').click();
+  }
+  window.addEventListener('hashchange',openLinkedFonts);
+  openLinkedFonts();
 })();

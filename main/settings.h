@@ -30,7 +30,8 @@ int app_settings_wallpaper(void);
 app_wallpaper_mode_t app_settings_wallpaper_mode(void);
 /// 只在写入成功后切换。/ Only change the active selection after a successful commit.
 bool app_settings_set_wallpaper(int index, app_wallpaper_mode_t mode);
-/// 空路径表示固件内建字体；非空为 SD 上的 TTF。/ Empty path is the built-in font; non-empty is a TTF on the SD card.
+/// 空值为初始默认；builtin 为明确选用内置；其他为卡上字体路径。
+/// Empty means automatic, builtin is an explicit choice, otherwise a card font path.
 const char* app_settings_font_path(void);
 bool app_settings_set_font_path(const char* path);
 /// 阅读默认字号，36..72、步长 4，默认 48。/ Default reading size, 36..72 in steps of 4, initially 48.

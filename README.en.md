@@ -13,6 +13,8 @@ Glint is community firmware for the MindReset Read Pico. Scan a code to open you
 
 The menus above are shown as they appear on the device. If the home card says **待开通统计**, the account needs access to WeRead’s daily statistics. [WeRead setup notes](components/weread/README.md)
 
+**Custom fonts (v0.4.1 or later)** · Insert a microSD card, return to the home screen and connect the reader to your computer with a USB data cable. In the web installer, select **导入字体** to preview one or more `.ttf` files. Click **配对小纸**, select your reader and confirm the transfer. On the reader, open **设置 → 字体 → 切换字体** to select a font or delete a custom one. The built-in font and full Chinese font cannot be deleted.
+
 ## Update your reader
 
 If you have v0.3.0 or later, connect to Wi-Fi and open **设置 → 系统更新**. Tap **检查更新** to check, **下载更新** to download, then **重启使用新版** to restart once the download is verified. For v0.2.1 and earlier, use the [web installer](https://xiixiixixi.github.io/glint-reader/) once to enable future on-device updates.
